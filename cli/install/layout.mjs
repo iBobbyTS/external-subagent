@@ -53,8 +53,8 @@ export function payloadManifestPath(platform = nativePlatform()) {
   return dir === null ? null : path.join(dir, 'payload.json');
 }
 
-export function pluginSourceRoot() {
-  return path.join(packageRoot(), 'plugins', 'codex', PLUGIN_NAME);
+export function pluginSourceRoot(name = PLUGIN_NAME) {
+  return path.join(packageRoot(), 'plugins', 'codex', name);
 }
 
 // The npm package version and the in-repo CLI version must agree; payload

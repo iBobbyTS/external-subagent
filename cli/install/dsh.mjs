@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { CliError } from '../errors.mjs';
 import { atomicWrite, readOptional, restoreOptional } from '../fs-atomic.mjs';
 import { MCP_BIN_NAME } from '../constants.mjs';
-import { nativeBinary, pluginSourceRoot, PLUGIN_NAME } from './layout.mjs';
+import { nativeBinary, pluginSourceRoot } from './layout.mjs';
 import { guardedRestores } from './plugin-stage.mjs';
 import { loadDshBindings, persistRegistry as persistDshRegistry, dshBindingsRegistryPath, canonicalHome } from './dsh-registry.mjs';
 
@@ -30,6 +30,9 @@ import { loadDshBindings, persistRegistry as persistDshRegistry, dshBindingsRegi
 // name cleanly).  The physical presence check below is a fail-closed guard
 // against a future dsh build that stops shipping it.
 const MCP_CLIENT_PACKAGE = '@deepseek-ai/dsh-mcp-client';
+// Both facade variants expose the same tools and share one DSH user skill.
+const DSH_SKILL_NAME = 'external-subagent';
+const DSH_PLUGIN_SOURCE = pluginSourceRoot(DSH_SKILL_NAME);
 // The npm dsh CLI rejects dump requests for the desktop profile (reserved
 // for the Electron-owned installation), so desktop cannot be verified by
 // naming it directly.  The refusal is name-only: the same composition is
@@ -251,12 +254,12 @@ function stripDisableOverrides(text) {
 }
 
 function skillPaths(dshHome) {
-  const dir = path.join(dshHome, 'skills', 'external-subagent');
+  const dir = path.join(dshHome, 'skills', DSH_SKILL_NAME);
   return { dir, file: path.join(dir, 'SKILL.md') };
 }
 
 function stageSkill(dshHome, source) {
-  const from = path.join(source, 'skills', 'external-subagent', 'SKILL.md');
+  const from = path.join(source, 'skills', DSH_SKILL_NAME, 'SKILL.md');
   const bytes = readOptional(from);
   if (bytes === null) throw new CliError('INVALID_PLUGIN_SOURCE', `plugin skill source is missing (${from})`);
   const { dir, file } = skillPaths(dshHome);
@@ -276,7 +279,7 @@ function stageSkill(dshHome, source) {
 // Remove the staged skill only when it is unmistakably ours: byte-equal
 // content, or an absent file.  Any other content stays and is reported.
 function unstageSkill(dshHome, source) {
-  const from = path.join(source, 'skills', 'external-subagent', 'SKILL.md');
+  const from = path.join(source, 'skills', DSH_SKILL_NAME, 'SKILL.md');
   const ours = readOptional(from);
   const { dir, file } = skillPaths(dshHome);
   const staged = readOptional(file);
@@ -426,7 +429,7 @@ function verifyWithDump(dshHome, profileName, options = {}) {
 }
 
 export function installDshPlugin(paths, options = {}) {
-  const source = options.source || pluginSourceRoot();
+  const source = options.source || DSH_PLUGIN_SOURCE;
   const dshHome = dshHomeFor(options, paths);
   const profileName = options.profile;
   const profileDir = dshProfileDir(options, paths);
@@ -490,7 +493,7 @@ export function installDshPlugin(paths, options = {}) {
 }
 
 export function uninstallDshPlugin(paths, options = {}) {
-  const source = options.source || pluginSourceRoot();
+  const source = options.source || DSH_PLUGIN_SOURCE;
   const dshHome = dshHomeFor(options, paths);
   const profileName = options.profile;
   const profileDir = dshProfileDir(options, paths);
@@ -683,7 +686,7 @@ export function uninstallAllDshBindings(paths, options = {}) {
   // The skill is shared across profiles; remove it once no binding remains.
   if (results.length > 0 && results.every((result) => result.status === 'released')) {
     try {
-      unstageSkill(dshHome, options.source || pluginSourceRoot());
+      unstageSkill(dshHome, options.source || DSH_PLUGIN_SOURCE);
     } catch { /* reported per-profile above; a stuck skill never fails the release */ }
   }
   // Release every registry claim for THIS dsh home (other homes keep theirs).
