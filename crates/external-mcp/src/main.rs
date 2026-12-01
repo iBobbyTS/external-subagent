@@ -21,12 +21,12 @@ async fn main() -> io::Result<()> {
     // endpoint when it is present while retaining the explicit socket for
     // isolated process tests and non-standard deployments.
     #[cfg(unix)]
-    let endpoint =
-        if socket.file_name().and_then(|name| name.to_str()) == Some("external-subagent.sock") {
+    let endpoint = match socket.file_name().and_then(|name| name.to_str()) {
+        Some("external-subagent.sock" | "external-subagent-debug.sock") => {
             socket.with_extension("mcp")
-        } else {
-            socket
-        };
+        }
+        _ => socket,
+    };
     // Windows mirror of `daemon_windows.rs`'s MCP derivation: the daemon always
     // serves MCP at `<rpc endpoint>.mcp`. Only the product RPC named pipe
     // (`\\.\pipe\<product>-daemon`, release or debug) is rewritten; isolated
