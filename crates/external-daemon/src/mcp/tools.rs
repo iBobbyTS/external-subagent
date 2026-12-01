@@ -286,6 +286,7 @@ fn rpc_context(method: &RpcMethod) -> (&'static str, Option<String>) {    match 
         RpcMethod::AgentModels { .. } => ("agent_models", None),
         RpcMethod::SubmitGeneral { .. } => ("spawn", None),
         RpcMethod::TaskList(_) => ("list", None),
+        RpcMethod::TaskActive => ("active", None),
         RpcMethod::TaskWait(input) => ("wait", wait_context_id(&input.agent_id)),
         RpcMethod::TaskMessage(input) => ("send", Some(input.agent_id.clone())),
         RpcMethod::TaskRespond(input) => ("respond", Some(input.agent_id.clone())),

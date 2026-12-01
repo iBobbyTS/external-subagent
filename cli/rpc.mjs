@@ -102,6 +102,9 @@ function rejectUnknownFields(command, input, allowed) {
 function methodFor(command, input) {
   switch (command) {
     case 'status': return { method: 'system_status' };
+    case 'active':
+      rejectUnknownFields('active', input, new Set());
+      return { method: 'task_active' };
     case 'status-refresh':
       rejectUnknownFields('status-refresh', input, new Set(['probe']));
       return { method: 'system_status_refresh', params: { probe: input.probe === true } };
@@ -278,6 +281,10 @@ export function projectDaemonResult(command, result) {
       return publicWaitBody(result);
     }
     case 'list': return { tasks: result.tasks.map(publicTask), next_cursor: result.next_cursor ?? null };
+    case 'active': return {
+      tasks: result.tasks.map(({ agent_id, phase, subagent, session_id }) => ({ agent_id: publicTaskId(agent_id), phase, subagent, session_id })),
+      truncated: result.truncated,
+    };
     case 'send': return { message_id: result.message_id, disposition: result.disposition };
     case 'respond': return { ...result.outcome, policy_reason_code: result.outcome.policy_reason_code ?? null };
     case 'cancel': case 'close': return { task: publicTask(result.task) };

@@ -16,7 +16,7 @@ mod tests;
 
 pub use error::{StoreError, StoreResult};
 pub use records::{
-    ControlDecision, LifecycleWrite, MessageState, NewTask, PendingRequestState,
+    ActiveTask, ControlDecision, LifecycleWrite, MessageState, NewTask, PendingRequestState,
     PendingResponseClaimDisposition, StoredMessage, StoredPendingRequest, StoredProcessIdentity,
     StoredTaskResult, TaskClaim, TaskOutcome, TaskPage, TaskPageFilter, TaskPhase, TaskQueryScope,
     TaskRecord, TaskResult, TaskWindowQuery, TerminalUpdate, TurnState,

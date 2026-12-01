@@ -11,7 +11,7 @@ use super::agents::{
 use super::config::{read_agent_config_snapshot, AgentConfigSnapshot};
 use super::errors::{map_scheduler, map_store, RpcError, RpcErrorCode};
 use super::types::{
-    ResponseDecision, RpcMethod, RpcRequest, RpcResponse, RpcSuccess, WaitTarget, MAX_LIST_TASKS,
+    ActiveTaskView, ResponseDecision, RpcMethod, RpcRequest, RpcResponse, RpcSuccess, WaitTarget, MAX_LIST_TASKS,
     MAX_REQUEST_FRAME_BYTES, MAX_REQUEST_ID_BYTES, MAX_RESULT_CHUNK_BYTES, MAX_WAIT,
     MAX_WAIT_AGENTS, MCP_VERSION,
 };
@@ -449,6 +449,17 @@ impl RpcService {
                 Ok(RpcSuccess::GeneralSubmitted {
                     task: task_view(submitted),
                 })
+            }
+            RpcMethod::TaskActive => {
+                let active = self.store.list_active_tasks(MAX_LIST_TASKS + 1).map_err(map_store)?;
+                let truncated = active.len() > MAX_LIST_TASKS;
+                let tasks = active.into_iter().take(MAX_LIST_TASKS).map(|task| ActiveTaskView {
+                    agent_id: task.agent_id,
+                    phase: task.phase,
+                    subagent: task.subagent,
+                    session_id: task.session_id,
+                }).collect();
+                Ok(RpcSuccess::TaskActive { tasks, truncated })
             }
             RpcMethod::TaskList(query) => {
                 if let Some(agent) = query.agent.as_deref() {
@@ -1087,6 +1098,31 @@ mod agent_probe_tests {
         )
         .unwrap();
         (directory, service)
+    }
+
+    #[test]
+    fn active_roster_wire_view_is_bounded_and_does_not_expose_task_content() {
+        let (_directory, service) = service();
+        for index in 0..=MAX_LIST_TASKS {
+            service.store.enqueue_task_authoritative(&external_store::NewTask {
+                agent_id: (10_000_000 + index).to_string(),
+                repository: format!("/private/{index}"),
+                workspace_path: format!("/private/{index}"),
+                runtime_hash: None,
+                prepared_launch_json: r#"{"admission":{"agent":"dsh"}}"#.into(),
+                initial_prompt: "private prompt".into(),
+            }).unwrap();
+        }
+        let reply = service.dispatch(RpcMethod::TaskActive).unwrap();
+        let body = serde_json::to_value(reply).unwrap();
+        assert_eq!(body["truncated"], true);
+        let tasks = body["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), MAX_LIST_TASKS);
+        assert_eq!(tasks[0], serde_json::json!({
+            "agent_id": (10_000_000 + MAX_LIST_TASKS).to_string(),
+            "phase": "QUEUED", "subagent": "dsh", "session_id": null,
+        }));
+        assert!(!body.to_string().contains("private"));
     }
 
     #[test]

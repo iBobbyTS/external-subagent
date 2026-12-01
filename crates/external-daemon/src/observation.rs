@@ -656,6 +656,8 @@ impl ObservationState {
                     Some(ToolOutcome::Succeeded) => ObservedCallStatus::Succeeded,
                     Some(ToolOutcome::Failed) => ObservedCallStatus::Failed,
                     Some(ToolOutcome::Cancelled) => ObservedCallStatus::Cancelled,
+                    // A later channel may confirm completion without outcome evidence.
+                    _ if terminal => call.status,
                     _ => ObservedCallStatus::Finished,
                 },
                 Some(ToolPhase::Scheduled) if !terminal => ObservedCallStatus::Pending,

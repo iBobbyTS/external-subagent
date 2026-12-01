@@ -71,6 +71,7 @@ pub enum RpcMethod {
     AgentModels(AgentModelsInput),
     SubmitGeneral(GeneralSubmitInput),
     TaskList(TaskListQuery),
+    TaskActive,
     TaskWait(TaskWaitQuery),
     TaskMessage(MessageInput),
     TaskRespond(RespondInput),
@@ -106,6 +107,7 @@ impl RpcMethod {
                 | "agent_models"
                 | "submit_general"
                 | "task_list"
+                | "task_active"
                 | "task_wait"
                 | "task_message"
                 | "task_respond"
@@ -147,6 +149,14 @@ pub enum TaskPhaseFilter {
     WaitingInput,
     Cancelling,
     Terminal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveTaskView {
+    pub agent_id: String,
+    pub phase: TaskPhase,
+    pub subagent: Option<String>,
+    pub session_id: Option<String>,
 }
 
 impl From<TaskPhaseFilter> for TaskPhase {
@@ -349,6 +359,10 @@ pub enum RpcSuccess {
     TaskListed {
         tasks: Vec<TaskView>,
         next_cursor: Option<String>,
+    },
+    TaskActive {
+        tasks: Vec<ActiveTaskView>,
+        truncated: bool,
     },
     TaskWait(TaskWaitBody),
     /// List-mode wait response. On the wire this serializes as a FLAT object

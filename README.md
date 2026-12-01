@@ -104,6 +104,8 @@ stale or missing binaries) and `postpack` runs the static tarball checks. A
 development checkout packs the same way (`npm pack` after `cargo` is
 available); see [docs/operations.md](docs/operations.md) for release checks.
 
+For a dedicated DSH sidebar plugin, the separate `dsh-external-subagent` bundle uses `external-subagent active` to read the latest 100 nonterminal tasks from the local daemon. This read-only CLI command does not expand the repository-scoped MCP `list` operation.
+
 ### Upgrade
 
 An in-place upgrade never kills a running task. `npm install` runs a

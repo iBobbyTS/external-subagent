@@ -79,6 +79,26 @@ fn all_tasks_reaped_excludes_queued_and_requires_terminal_cleanup() {
 }
 
 #[test]
+fn active_roster_spans_repositories_but_excludes_terminal_tasks() {
+    let (_directory, _path, store) = store();
+    let mut active = task("10000001", "/one", None);
+    active.prepared_launch_json = r#"{"admission":{"agent":"dsh"}}"#.into();
+    store.enqueue_task_authoritative(&active).unwrap();
+    running(&store, "10000001");
+    store.enqueue_task_authoritative(&task("10000002", "/two", None)).unwrap();
+    store.enqueue_task_authoritative(&task("10000003", "/three", None)).unwrap();
+    store.request_stop("10000003").unwrap();
+    store.store_task_result("10000003", &result(TaskOutcome::Cancelled)).unwrap();
+
+    let rows = store.list_active_tasks(100).unwrap();
+    assert_eq!(rows.iter().map(|row| (row.agent_id.as_str(), row.phase, row.subagent.as_deref())).collect::<Vec<_>>(), vec![
+        ("10000002", TaskPhase::Queued, None),
+        ("10000001", TaskPhase::Running, Some("dsh")),
+    ]);
+    assert_eq!(store.list_active_tasks(1).unwrap(), rows[..1]);
+}
+
+#[test]
 fn management_nonterminal_ids_include_queued_and_running_but_not_terminal() {
     let (_directory, _path, store) = store();
     store

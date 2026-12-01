@@ -251,6 +251,55 @@ fn tools_progress_permission_denial_and_dual_sources_do_not_recount_or_finish_ex
 }
 
 #[test]
+fn dual_source_tool_results_preserve_known_outcomes_in_either_order() {
+    use crate::observation::ObservedCallStatus;
+
+    for (phase, expected) in [
+        ("completed", ObservedCallStatus::Succeeded),
+        ("failed", ObservedCallStatus::Failed),
+    ] {
+        for telemetry_first in [true, false] {
+            let mut trace = Trace::new();
+            trace.send("session/event", json!({"type":"turn.started"}));
+            trace.send("session/event", json!({"type":"model.streaming","payload":{"kind":"tool_call","toolCallId":"call","toolName":"Bash","input":{"command":"pwd"}}}));
+            let telemetry = (
+                "v4/telemetry/event",
+                json!({"kind":"tool.lifecycle","toolCallId":"call","phase":phase}),
+            );
+            let session = (
+                "session/event",
+                json!({"type":"tool.updated","payload":{"toolCallId":"call","kind":"result","result":{}}}),
+            );
+            let notifications = if telemetry_first {
+                [telemetry, session]
+            } else {
+                [session, telemetry]
+            };
+            for (index, (method, params)) in notifications.into_iter().enumerate() {
+                trace.send(method, params);
+                let observed = trace.sink.activity.observation_snapshot();
+                assert_eq!(observed.tools[0].call_count, 1);
+                assert_eq!(
+                    observed.tools[0].recent_calls[0].status,
+                    if telemetry_first || index == 1 {
+                        expected
+                    } else {
+                        ObservedCallStatus::Finished
+                    },
+                    "phase={phase}, telemetry_first={telemetry_first}, index={index}"
+                );
+            }
+            let snapshot = trace.sink.activity.snapshot();
+            assert!(snapshot.active_tools.is_empty());
+            assert_eq!(
+                snapshot.window_60s.tool_calls_completed + snapshot.window_60s.tool_calls_failed,
+                1
+            );
+        }
+    }
+}
+
+#[test]
 fn known_ignored_and_unknown_or_damage_have_distinct_coverage() {
     let mut trace = Trace::new();
     trace.send("session/event", json!({"type":"turn.started"}));

@@ -22,6 +22,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { stageDebugPlugin } from './stage-debug-plugin.mjs';
 import { nativePlatform } from '../../cli/install/layout.mjs';
+import { atomicWrite } from '../../cli/fs-atomic.mjs';
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 // The staged directory and the manifest `platform` field derive from the
@@ -136,7 +137,10 @@ for (const [source, name] of binaries) {
     process.exit(1);
   }
   const target = path.join(platformDir, name);
-  fs.copyFileSync(sourcePath, target);
+  // Replacing a signed Mach-O in place can leave the running OS's code-signing
+  // cache attached to old bytes when a debug developer switches Cargo profiles.
+  if (isDebug && process.platform === 'darwin') atomicWrite(target, fs.readFileSync(sourcePath), 0o755);
+  else fs.copyFileSync(sourcePath, target);
   fs.chmodSync(target, 0o755);
   const bytes = fs.readFileSync(target);
   // The POSIX mode is part of the darwin/linux manifest contract (and the

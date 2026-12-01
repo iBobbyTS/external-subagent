@@ -129,6 +129,15 @@ pub struct StoredTaskResult {
     pub result_sha256: String,
 }
 
+/// Minimal identity and lifecycle data for the local active-task roster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveTask {
+    pub agent_id: String,
+    pub phase: TaskPhase,
+    pub subagent: Option<String>,
+    pub session_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskQueryScope<'a> {
     pub repository: Option<&'a str>,

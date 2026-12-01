@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use crate::error::{StoreError, StoreResult};
 use crate::lifecycle::insert_ledger;
 use crate::records::{
-    NewTask, StoredProcessIdentity, TaskClaim, TaskOutcome, TaskPage, TaskPageFilter, TaskPhase,
+    ActiveTask, NewTask, StoredProcessIdentity, TaskClaim, TaskOutcome, TaskPage, TaskPageFilter, TaskPhase,
     TaskQueryScope, TaskRecord, TaskWindowQuery, TurnState,
 };
 use crate::store::{i64_to_u64, now_millis, u64_to_i64, usize_to_i64, Store};
@@ -100,6 +100,26 @@ impl Store {
             .map(|id| query_task(&connection, &id))
             .transpose()
             .map(Option::flatten)
+    }
+
+    /// Return the latest nonterminal tasks across repositories, without reading task content.
+    pub fn list_active_tasks(&self, limit: usize) -> StoreResult<Vec<ActiveTask>> {
+        let connection = self.connection.lock().unwrap();
+        let mut statement = connection.prepare(
+            "SELECT agent_id, phase, session_id,
+                    CASE WHEN json_valid(prepared_launch_json) THEN
+                         CASE WHEN json_type(prepared_launch_json, '$.admission.agent') = 'text'
+                              THEN json_extract(prepared_launch_json, '$.admission.agent') END END
+             FROM tasks WHERE phase != ?1 AND closed_at IS NULL
+             ORDER BY rowid DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![TaskPhase::Terminal.as_str(), usize_to_i64(limit)?], |row| {
+            Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        rows.map(|row| {
+            let (agent_id, phase, session_id, subagent) = row?;
+            Ok(ActiveTask { agent_id, phase: TaskPhase::parse(&phase)?, subagent, session_id })
+        }).collect()
     }
 
     pub fn list_task_page(
