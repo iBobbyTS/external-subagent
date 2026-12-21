@@ -2,7 +2,7 @@
 name = "external-fixture-zcode"
 version = "0.1.4"
 edition = "2021"
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 serde_json = "1"

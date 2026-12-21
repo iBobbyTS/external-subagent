@@ -249,3 +249,10 @@ The JavaScript install/upgrade suites build the native facade through
 `target/debug` (no `--release`) and record `profile: debug` in the staged
 manifest. The default stays a release build for `prepack`/publishing, and
 `npm run check` is the JavaScript syntax gate.
+
+## License
+
+Original code and documentation in this repository are licensed under the
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Third-party dependencies remain
+under their respective licenses. Earlier releases remain available under the
+license terms under which they were published.

@@ -3,4 +3,4 @@ members = ["crates/external-contract", "crates/external-runtime", "crates/fixtur
 resolver = "2"
 
 [workspace.package]
-license = "MIT"
+license-file = "LICENSE"
