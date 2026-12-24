@@ -47,3 +47,4 @@ plugins/codex/external-subagent-debug/
 /git-worktree/
 .agent-work
 reference
+.codegraph
