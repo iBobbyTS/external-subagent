@@ -141,6 +141,7 @@ test('agent diagnose reads only the public wait projection and exports a bounded
     assert.equal(report.daemon.available, true);
     assert.equal(report.agent.task.agent_id, 10000001);
     assert.deepEqual(report.agent.request_ids, []);
+    assert.equal(report.agent.pending_request_count, 0);
     assert.match(report.agent.query_request_id, /^cli-/u);
     assert.equal(report.agent.identifiers_complete, false);
     assert.equal(report.logs.complete, false);

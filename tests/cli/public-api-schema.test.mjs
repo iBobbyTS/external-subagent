@@ -108,7 +108,13 @@ test('packaged public schema is the reduced external_subagent catalog', () => {
   assert.equal(nativeError.additionalProperties, false);
   assert.ok(Object.hasOwn(nativeError.properties, 'original'));
   assert.ok(Object.hasOwn(nativeError.properties, 'projection'));
-  assert.deepEqual(schema.properties.contracts.properties.external_subagent_result.output, ['task', 'result']);
+  const contracts = schema.properties.contracts.properties;
+  assert.deepEqual(contracts.external_subagent_wait.optional_output, ['pending_requests', 'activity', 'message_receipt']);
+  assert.deepEqual(contracts.external_subagent_list.task_fields, ['agent_id', 'status', 'subagent']);
+  assert.deepEqual(contracts.external_subagent_cancel.task_fields, ['agent_id', 'status']);
+  assert.deepEqual(contracts.external_subagent_close.task_fields, ['agent_id', 'status']);
+  assert.deepEqual(contracts.external_subagent_result.output, ['task', 'result', 'instruction']);
+  assert.deepEqual(contracts.external_subagent_result.optional_output, ['instruction']);
   assert.deepEqual(schema.properties.contracts.properties.external_subagent_result.input, [
     'agent_id', 'offset', 'limit',
   ]);
@@ -118,14 +124,13 @@ test('packaged public schema is the reduced external_subagent catalog', () => {
   assert.deepEqual(schema.properties.contracts.properties.external_subagent_respond.input, [
     'agent_id', 'request_id', 'decision', 'content',
   ]);
-  assert.deepEqual(schema.properties.contracts.properties.external_subagent_spawn.output, ['agent_id', 'status', 'session_id', 'instruction']);
+  assert.deepEqual(contracts.external_subagent_spawn.output, ['agent_id', 'status', 'session_id']);
   assert.deepEqual(schema.properties.contracts.properties.external_subagent_spawn.input, [
     'profile', 'subagent', 'repository', 'permission_mode', 'prompt', 'model', 'effort', 'developer_instructions', 'write_manifest',
   ]);
   assert.deepEqual(schema.properties.contracts.properties.external_subagent_spawn.idempotent, false);
   assert.deepEqual(schema.properties.result_projection.required, [
-    'outcome', 'final_text', 'partial', 'offset', 'total_bytes', 'next_offset', 'reason_code',
-    'failure_message',
+    'outcome', 'final_text', 'partial', 'next_offset',
   ]);
   assert.deepEqual(Object.keys(schema.properties.contracts.properties).sort(), schema.properties.tools.const.slice().sort());
   for (const contract of Object.values(schema.properties.contracts.properties)) {

@@ -1,6 +1,6 @@
 # MCP 工具与字段设计说明
 
-本文说明本项目对外注册的全部 10 个 MCP 工具，以及每个输入、输出字段的使用时机、存在理由和省略／移除影响。核对日期：2026-09-17。
+本文说明本项目对外注册的全部 10 个 MCP 工具，以及每个输入、输出字段的使用时机、存在理由和省略／移除影响。
 
 ## 0. 调用宿主、子代理与实例边界
 
@@ -37,7 +37,7 @@ Codex 支持 plugin 和直接 MCP 两种安装方式。host 注册只服务于�
 
 | 内容 | 源码／契约 |
 |---|---|
-| 工具清单、输入、输出、注册和错误映射 | [mcp.rs](../crates/external-daemon/src/mcp.rs)：`PUBLIC_TOOLS`、`SubagentMcp`、各 `Agent*Input/Output` |
+| 工具清单、输入、输出、注册和错误映射 | [mcp.rs](../crates/external-daemon/src/mcp.rs) 及其子模块：[schemas.rs](../crates/external-daemon/src/mcp/schemas.rs)、[views.rs](../crates/external-daemon/src/mcp/views.rs)、[tools.rs](../crates/external-daemon/src/mcp/tools.rs) |
 | 分页、等待、消息、请求响应的实际语义 | [handlers.rs](../crates/external-daemon/src/rpc/handlers.rs)：`RpcService`、[wait.rs](../crates/external-daemon/src/rpc/wait.rs)、[views.rs](../crates/external-daemon/src/rpc/views.rs)：`result_page_bounds` |
 | 仓库和写入范围约束 | [general.rs](../crates/external-core/src/general.rs)：`canonical_general_repository`、`validate_manifest`、`validate_write_scope` |
 | 共享类型化事件模型、错误与覆盖合同 | [event-model.md](event-model.md) |
@@ -48,7 +48,9 @@ Codex 支持 plugin 和直接 MCP 两种安装方式。host 注册只服务于�
 
 `tools/list` 的输入和输出 schema 主要由 Rust 类型生成；输出 schema 接受成功对象或公共错误对象。静态公共契约 JSON 不是全部运行时 schema 的完整副本。
 
-**CLI 与 MCP 同构**：`external-subagent <command> --json '<object>'` 与同名 `external_subagent_<command>` 工具使用相同的输入字段和输出投影（差异仅限 CLI 外层的 `ok/product/command` 包裹与 `agent_id` 的数字形式）。CLI 投影逻辑见 [rpc.mjs](../cli/rpc.mjs) 的 `projectDaemonResult`；两处必须同步修改。
+**CLI 与 MCP**：下文以 MCP 为准。`spawn`、`list`、`wait`、`cancel`、`close`、`result` 的精简规则也适用于 CLI（含 `spawn` 别名 `create`），不改输入和 daemon RPC。MCP 从 `result.structuredContent` 读取业务对象；CLI 从成功信封 `{ok, product, command, result}` 的 `result` 读取，例如独立 `result` 命令的正文在 `result.result.final_text`。两者的 `agent_id` 都是数字。不要假设所有接口相同：例如只有 CLI 的 `list` 接受 `workspace` 作为 `repository` 的别名，状态视图也不同（§4）。CLI 投影见 [rpc.mjs](../cli/rpc.mjs) 的 `projectDaemonResult`。
+
+**旧客户端迁移**：不要依赖固定字段数或 `spawn.instruction`；保存 `agent_id` 后调用 `wait`。列表优先读 `tasks[].subagent`，兼容旧版时可回退到 `input_identity.subagent`；需要完整任务信息改读独立 `result.task`，不必等到终态。缺失的 `pending_requests` 按空列表处理，回执、活动、诊断和提示按需读取；结果分页只看 `next_offset`，保留对旧版显式 `null` 和单页元数据的兼容。
 
 `list.repository` 在生成 schema、静态 schema 和 handler 中均要求提供。已知需按实现理解的差异：静态 JSON 允许 `list.phase/outcome/cursor=null`，实际自定义反序列化拒绝显式 `null`。调用方应省略无过滤条件的键。某些生成 schema 对 `Option<T>` 的可空表达也不能替代实际反序列化约束。
 
@@ -207,7 +209,6 @@ dsh 的 `model` 契约：接受 `provider:model`，按字符串中**第一个** 
 | `agent_id` | integer | 保存后用于 wait/send/respond/result/cancel/close/observe | 无法可靠操作刚创建的任务 |
 | `status` | string | 获取会话建立后的单一生命周期状态（通常为 running，亦可为建立后已完成/失败/等待输入等状态，不再返回内部 queued/preparing 瞬态） | 必须额外查询才能知道会话建立后状态；属于便利信息 |
 | `session_id` | string/null | 获取已建立的目标 subagent 会话 ID | 无法直接识别已建立的底层会话标识 |
-| `instruction` | string | 固定的下一步提示：任务已建立，使用 wait 等待响应；不得设置自动唤醒后结束回合来替代等待 | 客户端需自行知道下一步应等待；纯提示字段，可从契约推导 |
 
 spawn 是有意非幂等的：每次成功提交都是新建任务（agent id 冲突或活动 workspace 冲突返回 `conflict` 错误，而不是复用已有任务），因此不再输出提交 disposition 字段。曾经存在的 `submission_disposition`（`created / existing`）的 `existing` 分支没有生产者，已随死表面一并移除。
 
@@ -236,18 +237,26 @@ spawn 标注非幂等；返回超时按变体如实处理：
 
 ### 6.2 输出
 
-返回形态由输入决定：**标量 agent_id → 单 wait 对象**（下表六字段，与历史形状完全一致）；**列表 agent_id → 扁平键控对象** `{"<agent_id>": <单 wait 对象>, ..., "error": {"<id>": "duplicated"|"unknown_agent"}}`。键为公共数字 id，每个 id 键下即下表六字段的原样投影（重复 id 只等待一次、照常返回，重复本身仅进入 error 标记），不做跨 agent 合并；`error` 键仅在存在问题 id 时出现（成功响应省略该键；声明的 output schema 中它不是必填，MCP 宿主按 schema 校验结构化输出时不会因缺 `error` 拒绝成功响应）。列表元素一律 `message_receipt: null`，每元素 `timed_out` 跟随共享 deadline。
+标量 `agent_id` 返回下表的单个 wait 对象。列表返回扁平对象 `{"<agent_id>": <单个 wait 对象>, ..., "error": {"<id>": "duplicated"|"unknown_agent"}}`。每个已知 ID 独立应用下表的省略规则，重复 ID 只等待一次，`error` 仅在存在问题 ID 时出现。列表项共享等待截止时间，均省略 `message_receipt`。
 
 | 字段 | 类型 | 什么时候用、为什么有 | 移除影响 |
 |---|---|---|---|
-| `task` | PublicTaskHeader（§13.1） | 检查单一生命周期状态；wait 不重复携带不可变的准入 provenance 与 session_id（input_identity 由 list/result/cancel/close 的 PublicTask 提供） | 无法从等待响应直接判断任务生命周期 |
-| `pending_requests` | PublicPendingRequest[] | 找出需要 respond 的权限或用户问题 | 任务等待输入时缺少可操作的请求 ID 和语义 |
-| `activity` | PublicActivity | 查看文本尾部、近期工具频度、未决工具调用、模型活动、有界诊断摘要与遥测可信度 | 难以判断运行中是在工作还是停滞 |
+| `task` | PublicTaskHeader（§13.1） | 检查生命周期状态；完整任务信息见独立 `result.task` | 无法从等待响应直接判断任务生命周期 |
+| `pending_requests` | PublicPendingRequest[]/省略 | 找出需要 respond 的权限或用户问题；无可操作请求时省略 | 任务等待输入时缺少可操作的请求 ID 和语义 |
+| `activity` | PublicActivity/省略 | 查看文本尾部、近期工具频度、未决工具调用、模型活动、有界诊断摘要与遥测可信度 | 难以判断运行中是在工作还是停滞 |
 | `result` | PublicResult/null | 内嵌结果，避免再请求首段；`next_offset` 为 null 即已取完全文，否则按其继续分页 | 必须额外调用 result，长结果仍需分页 |
 | `timed_out` | boolean | 区分本次等待到期与事件唤醒 | 容易把等待到期误判为任务失败；不等于 status=timed_out |
-| `message_receipt` | MessageReceipt/null | 关联输入 message_id 的投递反馈 | 不能获知所发消息的投递状态；不保证模型已经执行消息要求 |
+| `message_receipt` | MessageReceipt/省略 | 关联输入 message_id 的投递反馈；无回执时省略 | 不能获知所发消息的投递状态；不保证模型已经执行消息要求 |
 
-嵌入结果 `next_offset=null` 时已取得全部结果，不必重复 result；否则沿 `next_offset` 继续。终态后的清理（close）与响应（respond）由调用方根据 `result`、`pending_requests` 与工具描述决定；wait 不再携带 advisory instruction 文本。任务失败且该 agent 的 expected/observed 版本不匹配时，版本提示由 spawn 输出的 `version_mismatch` 对象与 result 工具的 `instruction` 承载，wait 不重复。单项与批量等待统一按 2 MiB 帧预算处理，为增量活动文本预留空间。正常直接返回首页；超预算只降级一次：结果页缩至最多 16 KiB、问题正文至最多 1 KiB，压缩长结构化诊断。缩短的结果仍用 `next_offset` 续读。若仍超限则返回 `oversized`，不消耗活动文本游标；批量调用可减少目标数。
+`task`、`timed_out`、`result` 始终保留，非终态 `result=null`。仅当以下条件**全部满足**时省略整个 `activity`，否则原样保留：
+
+- `result.outcome=COMPLETED`、`partial=false`，且 `reason_code` 和 `failure_message` 均无值；
+- `diagnostics` 为空、`diagnostics_truncated` 不为 true，且 `telemetry_status=healthy`；
+- `model_activity` 缺失或其 `phase=completed`。
+
+嵌入结果 `next_offset=null` 时已取得全部结果，不必重复 result；否则沿 `next_offset` 继续（§13.3）。版本差异见 `status.subagents[].version_mismatch`，失败时也可查看独立 `result` 工具的顶层 `instruction`；`spawn` 和 `wait` 均不返回版本提示。
+
+单项与批量等待统一按 2 MiB 帧预算处理，为增量活动文本预留空间。正常直接返回首页；超预算只降级一次：结果页缩至最多 16 KiB、问题正文至最多 1 KiB，压缩长结构化诊断。缩短的结果仍用 `next_offset` 续读。若仍超限则返回 `oversized`，不消耗活动文本游标；批量调用可减少目标数。
 
 **停滞判断归 host：**daemon 不再做任何自动停滞判定：RUNNING 任务只由封闭集合中的真实来源终态化——自然完成、已发布 runtime 终态、显式 cancel/close、transport frame-limit 故障、lifecycle sink 失败、消息投递或控制响应失败、cancelling drain 与 graceful shutdown、以及 daemon 重启对持久 active 行的收敛。因此一个挂起的任务（例如某条工具调用一直不返回）会一直占用其容量槽位，直到 host 调用 cancel/close、执行显式 cancelling drain，或 daemon graceful shutdown。**注意：普通 drain（cancel_active 默认 false）不取消活跃任务，可能无限等待。** 新执行不再产生 `STALLED_NO_ACTIVITY` reason code；历史持久化的该 reason 仍照常透传（例如 `result.failure_message` 与 `reason_code`）。host 通过 status（RUNNING⇒进程活着）加上本节的 activity 观测（`in_flight_tool_count`/`oldest_in_flight_tool_age_ms` 是否仍有已跟踪调用未返回）自行决定是否 cancel；需要查看最近跑的是哪条指令或调用参数时，调用 observe。in-flight 只证明 subagent 尚未发出该调用的 result 事件，不证明命令子进程在推进；es 不传递工具输出、不探测子进程。
 
@@ -323,7 +332,7 @@ spawn 标注非幂等；返回超时按变体如实处理：
 
 | 字段 | 类型 | 使用理由 | 移除影响 |
 |---|---|---|---|
-| `tasks` | PublicTask[] | 返回符合范围与过滤条件的任务 | 无查询内容 |
+| `tasks` | object[] | 每项仅含 `agent_id`、`status`（§13.1）和 `subagent`（string/null，取自 `input_identity.subagent`，旧记录缺少该信息时为 null） | 无查询内容 |
 | `next_cursor` | string/null | 继续分页；null 表示没有续页 | 无法可靠取下一页；不能用条数猜是否结束 |
 
 ## 9. external_subagent_send
@@ -378,14 +387,14 @@ steer 优先于尚未投递的 es queue 消息；queue 之间保持 FIFO。空�
 
 ## 11. external_subagent_cancel 与 external_subagent_close
 
-两个工具均输入 `{ "agent_id": 12345678 }`，成功输出 `{ "task": PublicTask }`。
+两个工具均输入 `{ "agent_id": 12345678 }`，成功输出 `{ "task": PublicTaskHeader }`（仅 `agent_id`、`status`）。
 
 | 工具／字段 | 要求／类型 | 什么时候用、为什么有 | 省略／移除影响 |
 |---|---|---|---|
 | cancel 输入 `agent_id` | integer；必填 | 需要中止任务时指定目标 | 缺少报错；无法确定取消哪个任务 |
-| cancel 输出 `task` | PublicTask | 判断取消是否生效（status=cancelling/cancelled） | 无法从本次返回判断取消进展，需额外查询 |
+| cancel 输出 `task` | PublicTaskHeader | 判断取消是否生效（status=cancelling/cancelled） | 无法从本次返回判断取消进展，需额外查询 |
 | close 输入 `agent_id` | integer；必填 | 用完任务或需要关闭运行资源时指定目标 | 缺少报错；无法确定回收目标 |
-| close 输出 `task` | PublicTask | 确认关闭事实（status=closed） | 无法确认关闭是否完成 |
+| close 输出 `task` | PublicTaskHeader | 确认关闭事实（status=closed） | 无法确认关闭是否完成 |
 
 cancel 不删除历史；close 也保留历史。close 之后的存储结果仍可用 result 读取。两个工具都标记幂等和破坏性。
 
@@ -403,13 +412,13 @@ offset 是 UTF-8 **字节偏移**，须是合法字符边界；使用服务端 n
 |---|---|---|---|
 | `task` | PublicTask | 与读取的文本一起获得任务生命周期 | 单凭 null result 无法判断任务所处阶段 |
 | `result` | PublicResult/null | 终态文本；非终态为 null | 无法取得任务产物正文 |
-| `instruction` | string/null | 失败终态且版本不匹配时携带 `version mismatch, it may not work as expected`；其余情况为 null | 分页读取结果的调用方无法从结果面获知版本不匹配提示 |
+| `instruction` | string/省略 | 仅在失败终态（`FAILED`、`RUNTIME_LOST`、`RESULT_INVALID`）且版本不匹配时携带 `version mismatch, it may not work as expected`；与 `task`、`result` 同级 | 分页读取结果的调用方无法从结果面获知版本不匹配提示 |
 
 ## 13. 复用输出结构
 
 ### 13.1 PublicTask
 
-用于 list.tasks[]、cancel、result、close；wait 使用下面的 PublicTaskHeader。
+仅独立 `result` 工具的 `task` 返回完整 PublicTask，非终态也可读取。
 
 | 字段 | 类型 | 什么时候用、为什么有 | 移除影响 |
 |---|---|---|---|
@@ -418,9 +427,9 @@ offset 是 UTF-8 **字节偏移**，须是合法字符边界；使用服务端 n
 | `session_id` | string/null | 诊断：关联宿主会话 | 难以把任务与宿主会话对齐 |
 | `input_identity` | InputIdentity | 诊断：追溯任务接纳时配置与执行范围 | 只能看当前系统配置，无法解释历史任务 |
 
-`status` 是折叠后的单一状态：`queued / preparing / running / waiting_input / cancelling`（非终态）与 `completed / failed / cancelled / timed_out / runtime_lost / result_invalid`（终态）及 `closed`（close 之后，含回收）。失败原因细码不再出现在公共视图；深入诊断使用 diagnose（日志中的 failure 记录保留完整信息）。status 在输出类型中是 string，而非强制枚举。
+`status` 是折叠后的单一状态：`queued / preparing / running / waiting_input / cancelling`（非终态）与 `completed / failed / cancelled / timed_out / runtime_lost / result_invalid`（终态）及 `closed`（close 之后，含回收）。任务头不含原因细码；如有，见结果页的 `reason_code`。status 在输出类型中是 string，而非强制枚举。
 
-**PublicTaskHeader**（wait 专用）：`{ agent_id, status }`，即 PublicTask 去掉 `input_identity` 与 `session_id` 的收窄形式。准入 provenance（subagent、model、effort、config_revision、adapter_version、workspace、permission_mode）在 spawn 后不可变，session_id 也由 spawn 返回且不再变化，每次 wait 重复返回同一块没有新信息；需要 provenance 或 session_id 时读 spawn 的返回或 list/result/cancel/close 的完整 PublicTask。
+**PublicTaskHeader**（`wait`、`cancel`、`close`）：仅 `{ agent_id, status }`。`list.tasks[]` 在此基础上增加 `subagent`。需要 `session_id` 可读 `spawn` 或独立 `result.task`；完整 `input_identity` 只在后者中返回。
 
 ### 13.2 InputIdentity
 
@@ -439,6 +448,8 @@ offset 是 UTF-8 **字节偏移**，须是合法字符边界；使用服务端 n
 
 ### 13.3 PublicResult 与 PublicQuestion
 
+`wait` 内嵌页与独立 `result` 的结果页共用下表。每页始终包含 `outcome`、`final_text`、`partial`、`next_offset`（末页为 null）。仅在 `offset=0` 且 `next_offset=null` 时省略 `offset` 和 `total_bytes`；多页结果的首页、续页及末页均保留两者。
+
 | 结构／字段 | 类型 | 什么时候用、为什么有 | 移除影响 |
 |---|---|---|---|
 | Result.`outcome` | Outcome | 独立消费结果页时判断任务成功与否 | 需依赖外层 task；属于随结果携带的冗余上下文 |
@@ -446,11 +457,11 @@ offset 是 UTF-8 **字节偏移**，须是合法字符边界；使用服务端 n
 | Result.`partial` | boolean | 标识任务产物本身是否不完整 | 可能把中断后的片段当完整任务产物 |
 | Question.`text` | string | 问题正文（完整内嵌，最多16KiB） | 无法作出有上下文的回答 |
 | Question.`truncated` | boolean | 标识问题是否超出内嵌上限 | 易把截断问题当完整题目 |
-| Result 的 `offset` | integer | 识别本页字节起点，避免拼接错位 | 难以检测重复／错页 |
-| Result 的 `total_bytes` | integer | 知道全文长度、检查累计读取量 | 失去长度校验和进度信息；仍可用 next_offset 翻页 |
+| Result 的 `offset` | integer/省略 | 识别本页字节起点，避免拼接错位 | 难以检测重复／错页 |
+| Result 的 `total_bytes` | integer/省略 | 知道全文长度、检查累计读取量 | 失去长度校验和进度信息；仍可用 next_offset 翻页 |
 | Result 的 `next_offset` | integer/null | 获取下一页的合法字节起点；为 null 即表示已取完全文 | 无法可靠按服务端分页继续，尤其涉及 UTF-8 边界 |
-| Result 的 `reason_code` | string/null | 任务终态的机器可读原因（如 dsh 模型选择被拒为 `MODEL_REJECTED`）；`null` 表示没有特定原因（成功的 completed 任务、旧的无终态行结果，或仅有历史占位原因的记录） | 调用方只能依赖人类可读的 final_text 判断失败类别 |
-| Result 的 `failure_message` | string/null | 失败终态的有界结构化诊断（通常为单行 JSON；早期 fail_claim 行可能为纯文本，按不透明有界字符串防御性解析）；非失败或无持久化细节时为 null | 调用方需回退到 daemon 日志或 sqlite 才能定位失败 |
+| Result 的 `reason_code` | string/省略 | 任务终态的机器可读原因（如 dsh 模型选择被拒为 `MODEL_REJECTED`）；没有特定原因时省略（成功的 completed 任务、旧的无终态行结果，或仅有历史占位原因的记录） | 调用方只能依赖人类可读的 final_text 判断失败类别 |
+| Result 的 `failure_message` | string/省略 | 失败终态的有界结构化诊断（通常为单行 JSON；早期 fail_claim 行可能为纯文本，按不透明有界字符串防御性解析）；非失败或无持久化细节时省略 | 调用方需回退到 daemon 日志或 sqlite 才能定位失败 |
 
 `partial` 与分页完成是两个维度：可能 `partial=true` 且 `next_offset=null`，表示已取完一个不完整任务产物的全部文本。PublicQuestion 只出现在 wait 的 pending_requests 里且无分页契约——wait 是问题正文的唯一获取面。当整个 wait 响应逼近 2MiB 帧上限时，服务端会把内嵌问题降级为更短的有界前缀并保持 `truncated=true`（成功返回时保留 request_id）；`truncated` 因此表示“文本不完整”，不承诺 16KiB 全长。
 

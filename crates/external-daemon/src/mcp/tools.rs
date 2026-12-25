@@ -14,8 +14,7 @@ use super::types::{internal_task_id, public_task_id, PublicDecision, PublicRespo
 use super::views::{
     AgentListOutput, AgentObserveOutput, AgentRespondOutput, AgentResultOutput, AgentSendOutput,
     AgentSpawnOutput, AgentStateOutput, AgentWaitAnyOutput, AgentWaitElement, AgentWaitManyOutput,
-    AgentWaitOutput, PublicMessageDisposition, PublicResult, PublicTask, SPAWN_INSTRUCTION,
-    SystemStatusOutput,
+    AgentWaitOutput, PublicMessageDisposition, PublicResult, PublicTask, SystemStatusOutput,
 };
 use crate::rpc::{
     GeneralSubmitInput, MessageInput, RespondInput, ResponseDecision, ResponseOutcomeView,
@@ -443,14 +442,13 @@ impl SubagentMcp {
             agent_id: public_task_id(&task.agent_id).map_err(|e| e.with_operation("spawn"))?,
             status: task.status,
             session_id: task.session_id,
-            instruction: SPAWN_INSTRUCTION.to_owned(),
         })
     }
 
     #[tool(
     name = "external_subagent_wait",
     output_schema = tool_output_schema::<AgentWaitAnyOutput>(),
-    description = "Wait for persistent task progress. agent_id: one id or 1..16 ids; wait_time: deadline in seconds. wait_mode all (default) waits for all targets; any returns on first terminal; actionable pending requests wake either mode. Remove terminal ids before an any wait; unknown ids are not terminal. Waiting never cancels tasks. Array adds duplicated/unknown_agent errors; message_id scalar-only. Read the complete output; never truncate or select fields; follow next_offset with result until null. result=null means no result yet. timed_out is this wait's deadline, not task failure. Only outcome=COMPLETED is success. Native turn failure: final_text is the complete original error JSON (credentials redacted); failure_message has bounded ES diagnostics and cleanup_result. failure_message may be plain text: parse defensively, read cause separately, and do not immediately retry quota/authentication failures. Permissions: allow/deny; user-input: answer the full embedded question. Activity is telemetry, not proof of liveness or success: native-fact-only model_activity, bounded diagnostics, empty/zero may mean untracked. Progress/receipts do not wake waits. Use observe if activity suggests a stuck loop.",
+    description = "Wait for persistent task progress. agent_id: one id or 1..16 ids; wait_time: deadline in seconds. wait_mode all (default) waits for all targets; any returns on first terminal; actionable pending requests wake either mode. Remove terminal ids before an any wait; unknown ids are not terminal. Waiting never cancels tasks. Array adds duplicated/unknown_agent errors; message_id scalar-only. Read the complete output; never truncate or select fields; follow next_offset with result until null. result=null means no result yet. timed_out is this wait's deadline, not task failure. Only outcome=COMPLETED is success. Native turn failure: final_text is the complete original error JSON (credentials redacted); failure_message has bounded ES diagnostics and cleanup_result. failure_message may be plain text: parse defensively, read cause separately, and do not immediately retry quota/authentication failures. Permissions: allow/deny; user-input: answer the full embedded question. Activity is telemetry, not proof of liveness: native-only model_activity, bounded diagnostics, zero may mean untracked. Clean success omits activity. Empty pending_requests and absent receipts are omitted. Progress/receipts do not wake waits. Use observe if activity suggests a stuck loop.",
     annotations(
         read_only_hint = true,
         destructive_hint = false,
@@ -765,7 +763,7 @@ impl SubagentMcp {
     #[tool(
     name = "external_subagent_result",
     output_schema = tool_output_schema::<AgentResultOutput>(),
-    description = "Read a terminal result; read outcome before treating final_text as success. Native turn failure: final_text is the complete original error JSON (credentials redacted); failure_message has bounded ES diagnostics and cleanup_result. Follow next_offset until null to read the whole original error; return the complete output, never truncate. result=null while non-terminal. failure_message may be plain text: parse defensively as opaque; null means absent/not failure. User-input questions are in wait projections, not here.",
+    description = "Read a terminal result; read outcome before treating final_text as success. Native turn failure: final_text is the complete original error JSON (credentials redacted); failure_message has bounded ES diagnostics and cleanup_result. Follow next_offset until null to read the whole original error; return the complete output, never truncate. result=null while non-terminal. Optional failure_message may be plain text; parse defensively. User-input questions are in wait projections, not here.",
     annotations(
         read_only_hint = true,
         destructive_hint = false,
@@ -838,7 +836,6 @@ mod contract_default_tests {
         SystemStatusOutput, PUBLIC_TOOLS,
     };
     use crate::mcp::schemas::PublicPermissionMode;
-    use crate::mcp::views::SPAWN_INSTRUCTION;
     use crate::mcp::views::PublicComponentState;
     use crate::{
         observation::{ObservationSnapshot, OBSERVATION_SCHEMA},
@@ -1831,7 +1828,7 @@ mod contract_default_tests {
     }
 
     #[test]
-    fn every_tool_output_schema_compiles_and_accepts_error_and_legacy_success_shapes() {
+    fn every_tool_output_schema_compiles_and_accepts_error_and_success_shapes() {
         let facade = SubagentMcp::new(PathBuf::from("/tmp/schema.sock"), Duration::from_secs(1));
         let task = serde_json::json!({
             "agent_id":10000001, "status":"running", "session_id":null,
@@ -1841,8 +1838,7 @@ mod contract_default_tests {
                 "permission_mode":"build"
             }
         });
-        // The wait output carries the lifecycle header only; its schema must
-        // reject the full task shape that list/cancel/result still accept.
+        // Only result exposes full task identity.
         let wait_task = serde_json::json!({
             "agent_id":10000001, "status":"running"
         });
@@ -1875,13 +1871,13 @@ mod contract_default_tests {
             ("external_subagent_status", status),
             (
                 "external_subagent_spawn",
-                serde_json::json!({"agent_id":10000001,"status":"running","session_id":null,"instruction":SPAWN_INSTRUCTION}),
+                serde_json::json!({"agent_id":10000001,"status":"running","session_id":null}),
             ),
             ("external_subagent_wait", wait),
             ("external_subagent_observe", observation),
             (
                 "external_subagent_list",
-                serde_json::json!({"tasks":[],"next_cursor":null}),
+                serde_json::json!({"tasks":[{"agent_id":10000001,"status":"running","subagent":"codex"}],"next_cursor":null}),
             ),
             (
                 "external_subagent_send",
@@ -1893,13 +1889,13 @@ mod contract_default_tests {
             ),
             (
                 "external_subagent_cancel",
-                serde_json::json!({"task":task.clone()}),
+                serde_json::json!({"task":wait_task}),
             ),
             (
                 "external_subagent_result",
-                serde_json::json!({"task":task.clone(),"result":null,"instruction":null}),
+                serde_json::json!({"task":task,"result":null}),
             ),
-            ("external_subagent_close", serde_json::json!({"task":task})),
+            ("external_subagent_close", serde_json::json!({"task":wait_task})),
         ]);
         let error = serde_json::json!({"error":{
             "code":"not_found","message":"agent task was not found","component":"daemon",
@@ -1925,7 +1921,7 @@ mod contract_default_tests {
         }
 
         // The wait output narrows its task to the lifecycle header; its schema
-        // must reject the full PublicTask shape list/cancel/result accept.
+        // must reject the full PublicTask shape returned by result.
         let wait_tool = facade
             .tool_router
             .list_all()
@@ -2170,7 +2166,10 @@ mod contract_default_tests {
         let output = facade.agent_spawn_inner(input, || false).await.unwrap();
         assert_eq!(output.status, "running");
         assert!(output.session_id.is_some());
-        assert_eq!(output.instruction, SPAWN_INSTRUCTION);
+        assert!(serde_json::to_value(output)
+            .unwrap()
+            .get("instruction")
+            .is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]

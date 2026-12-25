@@ -209,21 +209,16 @@ function methodFor(command, input) {
   }
 }
 
-// The CLI projection is field-for-field identical to the MCP tool outputs:
-// both pass the daemon's public wire views through unchanged, except the
-// numeric agent_id coercion.
+// Only result carries the full task identity. Other commands project the
+// lifecycle header plus any command-specific fields from the daemon view.
 function publicTask(task) {
   return {
-    agent_id: publicTaskId(task.agent_id),
-    status: task.status,
+    ...publicTaskHeader(task),
     session_id: task.session_id ?? null,
     input_identity: task.input_identity ?? null,
   };
 }
 
-// The wait response carries only the task lifecycle header: admission
-// provenance and the session id never change after spawn, so wait does not
-// repeat them.
 function publicTaskHeader(task) {
   return {
     agent_id: publicTaskId(task.agent_id),
@@ -233,22 +228,39 @@ function publicTaskHeader(task) {
 
 function publicResult(result) {
   if (result == null) return null;
+  const singlePage = result.offset === 0 && result.next_offset === null;
   return {
     outcome: result.outcome,
     final_text: result.final_text,
     partial: result.partial,
-    offset: result.offset,
-    total_bytes: result.total_bytes,
+    ...(!singlePage && { offset: result.offset, total_bytes: result.total_bytes }),
     next_offset: result.next_offset ?? null,
-    reason_code: result.reason_code ?? null,
-    failure_message: result.failure_message ?? null,
+    ...(result.reason_code != null && { reason_code: result.reason_code }),
+    ...(result.failure_message != null && { failure_message: result.failure_message }),
   };
+}
+
+function canOmitActivity(result, activity) {
+  return (result?.outcome === 'COMPLETED' || result?.outcome === 'completed')
+    && result.partial === false
+    && result.reason_code == null && result.failure_message == null
+    && activity?.telemetry_status === 'healthy'
+    && (activity.diagnostics == null || activity.diagnostics.length === 0)
+    && activity.diagnostics_truncated !== true
+    && (activity.model_activity == null || activity.model_activity.phase === 'completed');
 }
 
 // One per-agent wait body: identical in scalar and list mode.
 function publicWaitBody(body) {
-  const { result: taskResult, task, activity, kind: _kind, ...rest } = body;
-  return { ...rest, task: publicTaskHeader(task), activity, result: publicResult(taskResult) };
+  const { task, result, activity, pending_requests, message_receipt, kind: _kind, ...rest } = body;
+  return {
+    ...rest,
+    task: publicTaskHeader(task),
+    ...(pending_requests?.length && { pending_requests }),
+    ...(message_receipt != null && { message_receipt }),
+    ...(!canOmitActivity(result, activity) && { activity }),
+    result: publicResult(result),
+  };
 }
 
 export function projectDaemonResult(command, result) {
@@ -258,7 +270,7 @@ export function projectDaemonResult(command, result) {
     case 'agent-probe': return { evidence: result.evidence, status: result.status };
     case 'agent-models': return result.catalog ?? result;
     case 'create': case 'spawn':
-      return { agent_id: publicTaskId(result.task.agent_id), status: result.task.status, session_id: result.task.session_id ?? null };
+      return { ...publicTaskHeader(result.task), session_id: result.task.session_id ?? null };
     case 'wait': {
       // List-mode response: kind=task_wait_many with a FLAT keyed object —
       // one key per distinct id carrying the wait body, plus an `error` key
@@ -280,15 +292,22 @@ export function projectDaemonResult(command, result) {
       }
       return publicWaitBody(result);
     }
-    case 'list': return { tasks: result.tasks.map(publicTask), next_cursor: result.next_cursor ?? null };
+    case 'list': return {
+      tasks: result.tasks.map((task) => ({ ...publicTaskHeader(task), subagent: task.input_identity?.subagent ?? null })),
+      next_cursor: result.next_cursor ?? null,
+    };
     case 'active': return {
       tasks: result.tasks.map(({ agent_id, phase, subagent, session_id }) => ({ agent_id: publicTaskId(agent_id), phase, subagent, session_id })),
       truncated: result.truncated,
     };
     case 'send': return { message_id: result.message_id, disposition: result.disposition };
     case 'respond': return { ...result.outcome, policy_reason_code: result.outcome.policy_reason_code ?? null };
-    case 'cancel': case 'close': return { task: publicTask(result.task) };
-    case 'result': return { task: publicTask(result.task), result: publicResult(result.result) };
+    case 'cancel': case 'close': return { task: publicTaskHeader(result.task) };
+    case 'result': return {
+      task: publicTask(result.task),
+      result: publicResult(result.result),
+      ...(result.instruction != null && { instruction: result.instruction }),
+    };
     case 'observe': return { ...result.observation, agent_id: publicTaskId(result.observation.agent_id) };
     default: throw new CliError('PROTOCOL_ERROR', `daemon returned an unsupported result for ${command}`);
   }

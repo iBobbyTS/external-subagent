@@ -99,7 +99,9 @@ native stdout / RPC frame / telemetry
 ## 5. 工具投影与 presence 语义
 
 `result` 仍读持久结果分页；`list`/`status` 职责不变；wait/observe 读共同状态。
-可选字段采用“缺 = 能力/证据未提供，而不是零值”的语义：
+MCP 和 CLI 的 `wait` 仅在任务完整成功且遥测、诊断和模型活动均无异常时省略整个
+`activity`（具体条件见 [MCP API §6.2](mcp-api.md#62-输出)）。这不表示缺少观测能力。
+下表中的 `activity.*` 仅在该对象返回时适用；其中可选字段缺失表示未提供相应证据，而不是零值。
 
 | 视图 | 字段 | 语义 |
 |---|---|---|
@@ -111,8 +113,8 @@ native stdout / RPC frame / telemetry
 | observe `coverage.*` | boolean/integer | 按实际能力与缺口生成；`dropped_events` 只统计已知丢弃，0 不证明完整。 |
 | `error.native_error` | 省略或对象 | 见 §3；只在完整脱敏原件仍可用时出现。 |
 
-wait 的 tail 上限与 take-on-delivery 游标含义保持不变：每次 wait 只交付上次之后
-新增的公开文本；中断或取消的多 agent wait 不消费未交付 tail。
+daemon 的 tail 上限与 take-on-delivery 游标含义保持不变：返回 `activity` 时，tail 只包含
+上次 wait 之后新增的公开文本；中断或取消的多 agent wait 不消费未交付 tail。
 
 ## 6. 已退役的共享词汇
 

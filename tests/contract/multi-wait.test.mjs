@@ -58,9 +58,11 @@ test('list-mode wait round-trips the flat keyed contract', { skip: win32Sockets 
     // Response side: flat public-id keys; the concentrated error map carries
     // the unknown id. The duplicated id's body is served under its own key.
     assert.deepEqual(Object.keys(result).sort(), ['10000001', 'error']);
-    assert.equal(result['10000001'].result.final_text, 'done-10000001');
-    assert.deepEqual(result['10000001'].task, { agent_id: 10000001, status: 'terminal' });
-    assert.equal(result['10000001'].message_receipt, null);
+    assert.deepEqual(result['10000001'], {
+      task: { agent_id: 10000001, status: 'terminal' },
+      timed_out: false,
+      result: { outcome: 'COMPLETED', final_text: 'done-10000001', partial: false, next_offset: null },
+    });
     assert.deepEqual(result.error, { '10000002': 'unknown_agent' });
   } finally {
     await new Promise((resolve) => server.close(resolve));

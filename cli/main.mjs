@@ -297,6 +297,7 @@ async function diagnose(paths, args) {
     const diagnostics = agentDiagnosticLogs(paths.logs, String(agent));
     try {
       const snapshot = await callDaemon(socket, 'wait', { agent_id: agent, wait_time: 0 });
+      const pending = snapshot.pending_requests ?? [];
       report.daemon.available = true;
       report.agent = {
         diagnostics,
@@ -304,10 +305,10 @@ async function diagnose(paths, args) {
         activity: snapshot.activity,
         session_id: snapshot.task?.session_id ?? null,
         turn_id: snapshot.task?.turn_id ?? null,
-        request_ids: Array.isArray(snapshot.pending_requests) ? snapshot.pending_requests.map((request) => request.request_id).filter(Boolean) : [],
+        request_ids: pending.map((request) => request.request_id).filter(Boolean),
         query_request_id: snapshot.__request_id ?? null,
-        identifiers_complete: Boolean(snapshot.task?.turn_id || (Array.isArray(snapshot.pending_requests) && snapshot.pending_requests.some((request) => request.request_id))),
-        pending_request_count: Array.isArray(snapshot.pending_requests) ? snapshot.pending_requests.length : null,
+        identifiers_complete: Boolean(snapshot.task?.turn_id || pending.some((request) => request.request_id)),
+        pending_request_count: pending.length,
         result_available: snapshot.result_available ?? (snapshot.result != null),
         observed_at_ms: Date.now(),
       };

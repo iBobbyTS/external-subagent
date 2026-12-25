@@ -522,11 +522,6 @@ impl SystemStatusOutput {
     }
 }
 
-/// Fixed advisory guidance in every spawn output: the task exists now, so
-/// the caller's next tool is wait.
-pub(crate) const SPAWN_INSTRUCTION: &str =
-    "Use external_subagent_wait to wait for the response; do not schedule automatic wake-up and end the turn instead.";
-
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AgentSpawnOutput {
@@ -534,7 +529,6 @@ pub struct AgentSpawnOutput {
     pub agent_id: u64,
     pub status: String,
     pub session_id: Option<String>,
-    pub instruction: String,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -547,10 +541,7 @@ pub struct PublicTask {
     pub input_identity: PublicInputIdentity,
 }
 
-/// The wait output's task projection: lifecycle only. Admission provenance is
-/// immutable after spawn and the session id is already returned by spawn, so
-/// wait never repeats either; list/result/close return the full
-/// [`PublicTask`].
+/// Shared lifecycle projection for wait, cancel and close.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PublicTaskHeader {
@@ -582,10 +573,34 @@ impl TryFrom<TaskHeaderView> for PublicTaskHeader {
     }
 }
 
+impl TryFrom<TaskView> for PublicTaskHeader {
+    type Error = ToolError;
+
+    fn try_from(value: TaskView) -> Result<Self, Self::Error> {
+        Ok(Self {
+            agent_id: public_task_id(&value.agent_id)?,
+            status: value.status,
+        })
+    }
+}
+
 impl TryFrom<crate::rpc::TaskWaitBody> for AgentWaitOutput {
     type Error = ToolError;
 
     fn try_from(value: crate::rpc::TaskWaitBody) -> Result<Self, Self::Error> {
+        let clean_success = value.result.as_ref().is_some_and(|result| {
+            result.outcome == TaskOutcome::Completed
+                && !result.partial
+                && result.reason_code.is_none()
+                && result.failure_message.is_none()
+        }) && value.activity.telemetry_status == TelemetryStatusView::Healthy
+            && value.activity.diagnostics.is_empty()
+            && !value.activity.diagnostics_truncated
+            && value
+                .activity
+                .model_activity
+                .as_ref()
+                .is_none_or(|model| model.phase == crate::rpc::ModelPhaseView::Completed);
         Ok(Self {
             task: value.task.try_into()?,
             pending_requests: value
@@ -593,7 +608,7 @@ impl TryFrom<crate::rpc::TaskWaitBody> for AgentWaitOutput {
                 .into_iter()
                 .map(Into::into)
                 .collect(),
-            activity: value.activity.into(),
+            activity: (!clean_success).then(|| value.activity.into()),
             result: value.result.map(TryInto::try_into).transpose()?,
             timed_out: value.timed_out,
             message_receipt: value.message_receipt.map(|r| PublicMessageReceipt {
@@ -657,14 +672,15 @@ pub struct PublicResult {
     pub outcome: PublicOutcome,
     pub final_text: String,
     pub partial: bool,
-    pub offset: usize,
-    pub total_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<usize>,
     /// `None` marks the last page: the caller has the whole final text.
     pub next_offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
-    /// Bounded structured failure detail. `None` serializes as `null`, the
-    /// same serialized behavior as the `reason_code` precedent.
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_message: Option<String>,
 }
 
@@ -672,12 +688,13 @@ impl TryFrom<TaskResultView> for PublicResult {
     type Error = ToolError;
 
     fn try_from(value: TaskResultView) -> Result<Self, Self::Error> {
+        let paged = value.offset != 0 || value.next_offset.is_some();
         Ok(Self {
             outcome: value.outcome.into(),
             final_text: value.final_text,
             partial: value.partial,
-            offset: value.offset,
-            total_bytes: value.total_bytes,
+            offset: paged.then_some(value.offset),
+            total_bytes: paged.then_some(value.total_bytes),
             next_offset: value.next_offset,
             reason_code: value.reason_code,
             failure_message: value.failure_message,
@@ -687,8 +704,29 @@ impl TryFrom<TaskResultView> for PublicResult {
 
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
+pub struct ListedTask {
+    #[schemars(range(min = 10000000, max = 99999999))]
+    pub agent_id: u64,
+    pub status: String,
+    pub subagent: Option<String>,
+}
+
+impl TryFrom<TaskView> for ListedTask {
+    type Error = ToolError;
+
+    fn try_from(value: TaskView) -> Result<Self, Self::Error> {
+        Ok(Self {
+            agent_id: public_task_id(&value.agent_id)?,
+            status: value.status,
+            subagent: value.input_identity.subagent,
+        })
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct AgentListOutput {
-    pub tasks: Vec<PublicTask>,
+    pub tasks: Vec<ListedTask>,
     pub next_cursor: Option<String>,
 }
 
@@ -905,10 +943,13 @@ impl From<TaskActivityView> for PublicActivity {
 #[schemars(deny_unknown_fields)]
 pub struct AgentWaitOutput {
     pub task: PublicTaskHeader,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_requests: Vec<PublicPendingRequest>,
-    pub activity: PublicActivity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<PublicActivity>,
     pub result: Option<PublicResult>,
     pub timed_out: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub message_receipt: Option<PublicMessageReceipt>,
 }
 
@@ -987,7 +1028,7 @@ pub struct AgentRespondOutput {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AgentStateOutput {
-    pub task: PublicTask,
+    pub task: PublicTaskHeader,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -997,6 +1038,7 @@ pub struct AgentResultOutput {
     pub result: Option<PublicResult>,
     /// Present only for a failed terminal result whose runtime version differs
     /// from the expected version; carries the byte-exact advisory.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub instruction: Option<String>,
 }
 
@@ -1083,6 +1125,16 @@ mod effort_projection_tests {
                 permission_mode: Some("plan".into()),
             },
         };
+        let header = PublicTaskHeader::try_from(task.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(header).unwrap(),
+            serde_json::json!({"agent_id":10000001,"status":"queued"})
+        );
+        let listed = ListedTask::try_from(task.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(listed).unwrap(),
+            serde_json::json!({"agent_id":10000001,"status":"queued","subagent":"zcode"})
+        );
         let public = PublicTask::try_from(task).unwrap();
         assert_eq!(public.input_identity.effort.as_deref(), Some("high"));
         let encoded = serde_json::to_value(&public).unwrap();
@@ -1109,18 +1161,18 @@ mod public_result_reason_tests {
     }
 
     #[test]
-    fn public_result_forwards_the_reason_code_and_serializes_null() {
+    fn public_result_only_forwards_known_reason_codes() {
         let rejected = PublicResult::try_from(result_view(Some("MODEL_REJECTED"))).unwrap();
         let encoded = serde_json::to_value(&rejected).unwrap();
         assert_eq!(encoded["reason_code"], "MODEL_REJECTED");
 
         let completed = PublicResult::try_from(result_view(None)).unwrap();
         let encoded = serde_json::to_value(&completed).unwrap();
-        assert!(encoded["reason_code"].is_null());
+        assert!(encoded.get("reason_code").is_none());
     }
 
     #[test]
-    fn public_result_forwards_the_failure_message_and_serializes_null() {
+    fn public_result_only_forwards_present_failure_messages() {
         let detail = r#"{"stage":"runtime_terminal","error_code":"RUNTIME_TERMINAL","stderr_tail":"401"}"#;
         let mut view = result_view(Some("RUNTIME_TERMINAL"));
         view.failure_message = Some(detail.into());
@@ -1133,12 +1185,25 @@ mod public_result_reason_tests {
             "401"
         );
 
-        // No detail (completed/cancelled or a historical row) serializes null
-        // exactly like reason_code, with the field still present.
         let completed = PublicResult::try_from(result_view(None)).unwrap();
         let encoded = serde_json::to_value(&completed).unwrap();
-        assert!(encoded.get("failure_message").is_some());
-        assert!(encoded["failure_message"].is_null());
+        assert!(encoded.get("failure_message").is_none());
+    }
+
+    #[test]
+    fn first_and_last_pages_keep_byte_positions_independent_of_partial() {
+        for (offset, next_offset, text) in [(0, Some(3), "中"), (3, None, "文")] {
+            let mut page = result_view(None);
+            page.offset = offset;
+            page.total_bytes = 6;
+            page.next_offset = next_offset;
+            page.final_text = text.into();
+            let value = serde_json::to_value(PublicResult::try_from(page).unwrap()).unwrap();
+            assert_eq!(value["offset"], offset);
+            assert_eq!(value["total_bytes"], 6);
+            assert_eq!(value["next_offset"], serde_json::json!(next_offset));
+            assert_eq!(value["partial"], true);
+        }
     }
 }
 
@@ -1647,37 +1712,106 @@ mod wait_many_schema_tests {
     use super::*;
     use schemars::schema_for;
 
-    fn wait_output() -> AgentWaitOutput {
-        AgentWaitOutput {
-            task: PublicTaskHeader {
-                agent_id: 10000001,
+    fn completed_wait() -> crate::rpc::TaskWaitBody {
+        let mut activity =
+            crate::rpc::views::task_activity_view(external_store::TaskPhase::Terminal, None);
+        activity.telemetry_status = TelemetryStatusView::Healthy;
+        crate::rpc::TaskWaitBody {
+            task: TaskHeaderView {
+                agent_id: "10000001".into(),
                 status: "completed".into(),
             },
-            pending_requests: Vec::new(),
-            activity: PublicActivity {
-                latest_text_tail: String::new(),
-                latest_text_truncated: false,
-                tool_calls_last_60s: 0,
-                in_flight_tool_count: 0,
-                model_request_active: false,
-                last_activity_age_ms: None,
-                oldest_in_flight_tool_age_ms: None,
-                model_activity: None,
-                diagnostics: Vec::new(),
-                diagnostics_truncated: false,
-                telemetry_status: PublicTelemetryStatus::Unavailable,
-            },
-            result: None,
+            pending_requests: vec![],
+            activity,
+            result: Some(TaskResultView {
+                outcome: TaskOutcome::Completed,
+                final_text: "好".into(),
+                partial: false,
+                offset: 0,
+                total_bytes: 3,
+                next_offset: None,
+                reason_code: None,
+                failure_message: None,
+            }),
             timed_out: false,
             message_receipt: None,
         }
+    }
+
+    #[test]
+    fn compact_wait_validates_in_both_shapes() {
+        let expected = serde_json::json!({
+            "task": {"agent_id":10000001,"status":"completed"},
+            "result": {"outcome":"COMPLETED","final_text":"好","partial":false,"next_offset":null},
+            "timed_out":false
+        });
+        let scalar = AgentWaitOutput::try_from(completed_wait()).unwrap();
+        assert_eq!(serde_json::to_value(scalar).unwrap(), expected);
+        let many = serde_json::to_value(many_output(None)).unwrap();
+        assert_eq!(many["10000001"], expected);
+        let schema = serde_json::to_value(schema_for!(AgentWaitAnyOutput)).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        assert!(validator.is_valid(&expected));
+        assert!(validator.is_valid(&many));
+    }
+
+    #[test]
+    fn wait_preserves_running_failed_and_anomalous_activity() {
+        let project =
+            |body| serde_json::to_value(AgentWaitOutput::try_from(body).unwrap()).unwrap();
+        let mut running = completed_wait();
+        running.result = None;
+        running.task.status = "running".into();
+        running.timed_out = true;
+        running.activity.latest_text_tail = "working".into();
+        let value = project(running);
+        assert_eq!(value["activity"]["latest_text_tail"], "working");
+        assert_eq!(value["timed_out"], true);
+        assert_eq!(value.get("result"), Some(&serde_json::Value::Null));
+
+        let mut failed = completed_wait();
+        failed.task.status = "failed".into();
+        let result = failed.result.as_mut().unwrap();
+        result.outcome = TaskOutcome::Failed;
+        result.failure_message = Some("failure".into());
+        let value = project(failed);
+        assert!(value.get("activity").is_some());
+        assert_eq!(value["result"]["failure_message"], "failure");
+
+        let mut body = completed_wait();
+        body.activity.model_activity = Some(crate::rpc::ModelActivityView {
+            request_id: None,
+            phase: crate::rpc::ModelPhaseView::StreamStalled,
+            retry: None,
+        });
+        assert_eq!(
+            project(body)["activity"]["model_activity"]["phase"],
+            "stream_stalled"
+        );
+        let mut body = completed_wait();
+        body.activity
+            .diagnostics
+            .push(crate::rpc::ActivityDiagnosticView {
+                source: external_contract::events::SourceProtocol::ZcodeSession,
+                reason: "malformed".into(),
+                impact: external_contract::events::Impact::Unknown,
+                discriminator: "tool.updated".into(),
+                count: 1,
+                last_observed_at: 123,
+            });
+        assert_eq!(
+            project(body)["activity"]["diagnostics"][0]["reason"],
+            "malformed"
+        );
     }
 
     fn many_output(error: Option<std::collections::BTreeMap<String, String>>) -> AgentWaitManyOutput {
         let mut waits = std::collections::BTreeMap::new();
         waits.insert(
             "10000001".to_owned(),
-            AgentWaitElement::Wait(Box::new(wait_output())),
+            AgentWaitElement::Wait(Box::new(
+                AgentWaitOutput::try_from(completed_wait()).unwrap(),
+            )),
         );
         AgentWaitManyOutput { waits, error }
     }

@@ -374,7 +374,7 @@
     },
     "wait": {
       "type": "object",
-      "description": "Wait for persistent task progress. agent_id: one id or 1..16 ids; wait_time: deadline in seconds. wait_mode all (default) waits for all targets; any returns on first terminal; actionable pending requests wake either mode. Remove terminal ids before an any wait; unknown ids are not terminal. Waiting never cancels tasks. Array adds duplicated/unknown_agent errors; message_id scalar-only. Read the complete output; never truncate or select fields; follow next_offset with result until null. result=null means no result yet. timed_out is this wait's deadline, not task failure. Only outcome=COMPLETED is success. Native turn failure: final_text is the complete original error JSON (credentials redacted); failure_message has bounded ES diagnostics and cleanup_result. failure_message may be plain text: parse defensively, read cause separately, and do not immediately retry quota/authentication failures. Permissions: allow/deny; user-input: answer the full embedded question. Activity is telemetry, not proof of liveness or success: native-fact-only model_activity, bounded diagnostics, empty/zero may mean untracked. Progress/receipts do not wake waits. Use observe if activity suggests a stuck loop.",
+      "description": "Wait for persistent task progress. agent_id: one id or 1..16 ids; wait_time: deadline in seconds. wait_mode all (default) waits for all targets; any returns on first terminal; actionable pending requests wake either mode. Remove terminal ids before an any wait; unknown ids are not terminal. Waiting never cancels tasks. Array adds duplicated/unknown_agent errors; message_id scalar-only. Read the complete output; never truncate or select fields; follow next_offset with result until null. result=null means no result yet. timed_out is this wait's deadline, not task failure. Only outcome=COMPLETED is success. Native turn failure: final_text is the complete original error JSON (credentials redacted); failure_message has bounded ES diagnostics and cleanup_result. failure_message may be plain text: parse defensively, read cause separately, and do not immediately retry quota/authentication failures. Permissions: allow/deny; user-input: answer the full embedded question. Activity is telemetry, not proof of liveness: native-only model_activity, bounded diagnostics, zero may mean untracked. Clean success omits activity. Empty pending_requests and absent receipts are omitted. Progress/receipts do not wake waits. Use observe if activity suggests a stuck loop.",
       "required": [
         "agent_id"
       ],
@@ -441,7 +441,7 @@
     },
     "result": {
       "type": "object",
-      "description": "Read a terminal result; read outcome before treating final_text as success. Native turn failure: final_text is the complete original error JSON (credentials redacted); failure_message has bounded ES diagnostics and cleanup_result. Follow next_offset until null to read the whole original error; return the complete output, never truncate. result=null while non-terminal. failure_message may be plain text: parse defensively as opaque; null means absent/not failure. User-input questions are in wait projections, not here.",
+      "description": "Read a terminal result; read outcome before treating final_text as success. Native turn failure: final_text is the complete original error JSON (credentials redacted); failure_message has bounded ES diagnostics and cleanup_result. Follow next_offset until null to read the whole original error; return the complete output, never truncate. result=null while non-terminal. Optional failure_message may be plain text; parse defensively. User-input questions are in wait projections, not here.",
       "required": [
         "agent_id"
       ],
@@ -467,15 +467,12 @@
     },
     "result_projection": {
       "type": "object",
+      "description": "Only paged responses carry offset and total_bytes, including the last continuation. Missing failure details are omitted.",
       "required": [
         "outcome",
         "final_text",
         "partial",
-        "offset",
-        "total_bytes",
-        "next_offset",
-        "reason_code",
-        "failure_message"
+        "next_offset"
       ],
       "properties": {
         "outcome": {
@@ -685,8 +682,7 @@
           "output": [
             "agent_id",
             "status",
-            "session_id",
-            "instruction"
+            "session_id"
           ],
           "idempotent": false
         },
@@ -705,6 +701,7 @@
             "timed_out",
             "message_receipt"
           ],
+          "optional_output": ["pending_requests", "activity", "message_receipt"],
           "output_many": "<agent_id> keys, \"error\" only when an id was duplicated or unknown",
           "agent_id_forms": "scalar or array of 1..=16",
           "parallel_note": "spawn all subagents first, then wait once with the full id list"
@@ -732,7 +729,8 @@
           "output": [
             "tasks",
             "next_cursor"
-          ]
+          ],
+          "task_fields": ["agent_id", "status", "subagent"]
         },
         "external_subagent_send": {
           "input": [
@@ -776,7 +774,8 @@
           ],
           "output": [
             "task"
-          ]
+          ],
+          "task_fields": ["agent_id", "status"]
         },
         "external_subagent_result": {
           "input": [
@@ -786,8 +785,10 @@
           ],
           "output": [
             "task",
-            "result"
-          ]
+            "result",
+            "instruction"
+          ],
+          "optional_output": ["instruction"]
         },
         "external_subagent_close": {
           "input": [
@@ -795,7 +796,8 @@
           ],
           "output": [
             "task"
-          ]
+          ],
+          "task_fields": ["agent_id", "status"]
         }
       }
     },

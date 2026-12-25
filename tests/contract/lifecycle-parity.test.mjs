@@ -140,7 +140,9 @@ test('lifecycle parity preserves queue, bounded approval, cancellation and obser
       request_id: 'request-1', kind: 'permission',
       tool_name: 'Read', operation: 'read', summary: 'read 1',
     });
-    assert.equal(waited.result.message_receipt, null);
+    assert.equal(Object.hasOwn(waited.result, 'message_receipt'), false);
+    assert.equal(waited.result.result, null);
+    assert.equal(waited.result.activity.telemetry_status, 'healthy');
     const response = await runCli(socket, 'respond', { agent_id: agentId, request_id: 'request-1', decision: 'allow' });
     assert.equal(response.result.disposition, 'accepted');
     // Every remaining request is still actionable: the next wait wakes again
@@ -151,7 +153,8 @@ test('lifecycle parity preserves queue, bounded approval, cancellation and obser
     assert.equal(afterResponse.result.pending_requests[0].request_id, 'request-2');
     assert.equal(afterResponse.result.pending_requests.some(({ request_id }) => request_id === 'request-1'), false);
     await assert.rejects(() => runCli(socket, 'respond', { agent_id: agentId, request_id: 'request-1', decision: 'allow' }), /late or duplicate|REQUEST_NOT_PENDING/);
-    await runCli(socket, 'cancel', { agent_id: agentId });
+    const cancellation = await runCli(socket, 'cancel', { agent_id: agentId });
+    assert.deepEqual(cancellation.result, { task: taskHeader('cancelling') });
     const cancelled = await runCli(socket, 'wait', { agent_id: agentId, wait_time: 0 });
     assert.equal(cancelled.result.task.status, 'cancelling');
     await assert.rejects(() => runCli(socket, 'respond', { agent_id: agentId, request_id: 'request-2', decision: 'deny' }), /late or duplicate|REQUEST_NOT_PENDING/);
@@ -160,7 +163,7 @@ test('lifecycle parity preserves queue, bounded approval, cancellation and obser
     assert.equal(observed.result.agent_id, agentId);
     assert.deepEqual(observed.result.reasoning.source, { protocol: 'zcode_session', channel: 'summary' });
     const closed = await runCli(socket, 'close', { agent_id: agentId });
-    assert.equal(closed.result.task.status, 'closed');
+    assert.deepEqual(closed.result, { task: taskHeader('closed') });
     assert.equal(fixture.getRespondCount(), 3);
   } finally {
     await new Promise((resolve) => fixture.server.close(resolve));

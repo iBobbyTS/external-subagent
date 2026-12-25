@@ -136,6 +136,10 @@ test('CLI forwards wait message_id when declared', { skip: win32Sockets }, async
   try {
     const result = await callDaemon(socketPath, 'wait', { agent_id: 10000001, wait_time: 0, message_id: 'message-1' });
     assert.deepEqual(result.message_receipt, { message_id: 'message-1', state: 'queued', failure_code: null });
+    assert.equal(Object.hasOwn(result, 'pending_requests'), false);
+    assert.equal(result.timed_out, true);
+    assert.equal(result.result, null);
+    assert.equal(result.activity.telemetry_status, 'healthy');
   } finally { await new Promise((resolve) => server.close(resolve)); }
 });
 
@@ -167,7 +171,7 @@ test('CLI maps workspace list scope to daemon repository scope', { skip: win32So
   finally { await new Promise((resolve) => server.close(resolve)); }
 });
 
-test('CLI passes list agent filter and projects persisted input identity', { skip: win32Sockets }, async () => {
+test('CLI passes list agent filter and returns only persisted subagent with each header', { skip: win32Sockets }, async () => {
   const socketPath = path.join(os.tmpdir(), `external-cli-list-identity-${process.pid}-${Date.now()}.sock`);
   const identity = {
     subagent: 'zcode', config_revision: 7, adapter_version: '0.1.0', model: null, model_source: 'native',
@@ -178,13 +182,22 @@ test('CLI passes list agent filter and projects persisted input identity', { ski
     assert.equal(request.method, 'task_list');
     assert.equal(request.params.subagent, 'future-provider');
     socket.end(`${JSON.stringify({ request_id: request.request_id, outcome: 'success', result: {
-      kind: 'task_listed', tasks: [{ agent_id: '10000001', status: 'running', session_id: null, input_identity: identity }], next_cursor: null,
+      kind: 'task_listed', next_cursor: 'page-2', tasks: [
+        { agent_id: '10000001', status: 'running', session_id: 'session-123', input_identity: identity },
+        { agent_id: '10000002', status: 'closed', session_id: null, input_identity: null },
+      ],
     } })}\n`);
   }));
   await new Promise((resolve) => server.listen(socketPath, resolve));
   try {
     const result = await callDaemon(socketPath, 'list', { subagent: 'future-provider', repository: '/workspace' });
-    assert.deepEqual(result.tasks[0].input_identity, identity);
+    assert.deepEqual(result, {
+      tasks: [
+        { agent_id: 10000001, status: 'running', subagent: 'zcode' },
+        { agent_id: 10000002, status: 'closed', subagent: null },
+      ],
+      next_cursor: 'page-2',
+    });
   } finally { await new Promise((resolve) => server.close(resolve)); }
 });
 
@@ -281,26 +294,63 @@ test('CLI public projection removes private RPC fields and result digest', () =>
   const projected = projectDaemonResult('result', {
     kind: 'task_result',
     task,
+    instruction: null,
     result: { outcome: 'COMPLETED', final_text: 'ok', partial: false, result_sha256: 'private', offset: 0, total_bytes: 2, next_offset: null, complete: true },
   });
   assert.deepEqual(Object.keys(projected).sort(), ['result', 'task']);
   assert.deepEqual(projected.task, { agent_id: 10000001, status: 'completed', session_id: null, input_identity: null });
   // A legacy daemon frame may still carry the retired digest or the retired
   // completeness flag; the projection must not forward either.
-  assert.equal(projected.result.result_sha256, undefined);
-  assert.equal(projected.result.complete, undefined);
-  assert.equal(projected.result.failure_message, null);
+  assert.deepEqual(projected.result, { outcome: 'COMPLETED', final_text: 'ok', partial: false, next_offset: null });
 });
 
-test('CLI public projection carries the terminal reason code and defaults to null', () => {
-  const task = { agent_id: '10000001', status: 'failed', session_id: null, input_identity: null };
-  const base = { outcome: 'FAILED', final_text: 'model selection was rejected: unknown model: foo', partial: true, offset: 0, total_bytes: 51, next_offset: null, complete: true };
-  const rejected = projectDaemonResult('result', { kind: 'task_result', task, result: { ...base, reason_code: 'MODEL_REJECTED' } });
-  assert.equal(rejected.result.reason_code, 'MODEL_REJECTED');
-  // A legacy daemon frame without the field still projects an explicit null.
-  const legacy = projectDaemonResult('result', { kind: 'task_result', task, result: base });
-  assert.equal(legacy.result.reason_code, null);
-  assert.equal(Object.hasOwn(legacy.result, 'reason_code'), true);
+test('CLI result retains task identity, failure details and any daemon advisory', () => {
+  const task = { agent_id: '10000001', status: 'failed', session_id: 'session-123', input_identity: { subagent: 'zcode', model: 'foo' } };
+  const result = { outcome: 'FAILED', final_text: 'bad model', partial: true, next_offset: null, reason_code: 'MODEL_REJECTED', failure_message: 'unknown model: foo' };
+  const instruction = 'Check runtime versions.';
+  const projected = projectDaemonResult('result', { task, result: { ...result, offset: 0, total_bytes: 9 }, instruction });
+  assert.deepEqual(projected, { task: { ...task, agent_id: 10000001 }, result, instruction });
+});
+
+test('CLI wait and result retain offsets on both ends of a multi-page result', () => {
+  const task = { agent_id: '10000001', status: 'completed' };
+  const base = { outcome: 'COMPLETED', partial: false, total_bytes: 6 };
+  for (const page of [
+    { ...base, final_text: '你', offset: 0, next_offset: 3 },
+    { ...base, final_text: '好', offset: 3, next_offset: null },
+  ]) {
+    const body = { task, activity: { telemetry_status: 'healthy' }, timed_out: false, result: { ...page, reason_code: null, failure_message: null } };
+    assert.deepEqual(projectDaemonResult('result', body).result, page);
+    assert.deepEqual(projectDaemonResult('wait', body).result, page);
+  }
+});
+
+test('CLI wait omits activity only for a healthy, unqualified completion', () => {
+  const task = { agent_id: '10000001', status: 'completed' };
+  const result = { outcome: 'completed', partial: false, final_text: 'ok', offset: 0, total_bytes: 2, next_offset: null };
+  const activity = { telemetry_status: 'healthy', diagnostics: [], diagnostics_truncated: false, latest_text_tail: 'done' };
+  const wait = (resultFields, activityFields) => projectDaemonResult('wait', {
+    task, result: { ...result, ...resultFields }, activity: { ...activity, ...activityFields },
+    timed_out: false, pending_requests: [], message_receipt: null,
+  });
+  assert.deepEqual(wait({}, { model_activity: { phase: 'completed' } }), {
+    task: { agent_id: 10000001, status: 'completed' }, timed_out: false,
+    result: { outcome: 'completed', partial: false, final_text: 'ok', next_offset: null },
+  });
+  for (const fields of [
+    { outcome: 'FAILED' }, { partial: true }, { reason_code: 'REASON' }, { failure_message: 'details' },
+  ]) {
+    const projected = wait(fields, {});
+    assert.deepEqual(projected.activity, activity, JSON.stringify(fields));
+    assert.deepEqual(projected.result, { outcome: result.outcome, partial: false, final_text: result.final_text, next_offset: null, ...fields });
+  }
+  for (const fields of [
+    { telemetry_status: 'degraded' }, { telemetry_status: 'unavailable' }, { telemetry_status: undefined },
+    { diagnostics: [{ reason: 'malformed' }] }, { diagnostics_truncated: true },
+    ...['started', 'failed', 'retry_scheduled', 'stream_stalled'].map((phase) => ({ model_activity: { phase } })),
+  ]) {
+    assert.deepEqual(wait({}, fields).activity, { ...activity, ...fields }, JSON.stringify(fields));
+  }
 });
 
 test('CLI rejects the removed result question paging before connecting', () => {
