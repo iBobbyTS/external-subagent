@@ -2,7 +2,7 @@
 name = "external-agent-agy"
 version = "0.1.0"
 edition = "2021"
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 external-contract = { path = "../../external-contract" }
