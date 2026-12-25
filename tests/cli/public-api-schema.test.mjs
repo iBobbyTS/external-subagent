@@ -48,21 +48,28 @@ test('packaged public schema is the reduced external_subagent catalog', () => {
   assert.equal(schema.properties.spawn.properties.developer_instructions.maxLength, 1048576);
   assert.equal(schema.properties.list.properties.limit.default, 100);
   assert.equal(schema.properties.wait.properties.wait_time.default, 290);
+  assert.equal(schema.properties.wait.properties.wait_time.minimum, 0);
   assert.equal(schema.properties.wait.properties.wait_time.maximum, 600);
   assert.equal(schema.properties.wait.properties.wait_mode.default, 'all');
   assert.deepEqual(schema.properties.wait.properties.wait_mode.enum, ['all', 'any']);
   assert.ok(schema.properties.list.required.includes('repository'));
   assert.equal(schema.properties.wait.properties.supports_answer, undefined);
   assert.equal(schema.properties.wait.properties.after_revision, undefined);
-  assert.match(schema.properties.wait.description, /actionable pending request/u);
-  assert.match(schema.properties.wait.description, /embedded question/u);
-  assert.match(schema.properties.wait.description, /in_flight_tool_count/u);
-  assert.match(schema.properties.wait.description, /oldest_in_flight_tool_age_ms/u);
-  assert.match(schema.properties.wait.description, /model_activity/u);
-  assert.match(schema.properties.wait.description, /diagnostics_truncated/u);
-  assert.match(schema.properties.wait.description, /summary_limit/u);
-  assert.equal(schema.properties.wait.description.includes('last_tool_calls'), false);
-  assert.equal(schema.properties.wait.description.includes('reasoning tail'), false);
+  const waitDescription = schema.properties.wait.description;
+  for (const fact of [
+    'actionable pending request',
+    'embedded question',
+    'timed_out',
+    'Read the complete output',
+    'next_offset',
+    'credentials redacted',
+    'Permissions: allow/deny',
+    'Activity is telemetry',
+  ]) {
+    assert.ok(waitDescription.includes(fact), `wait description lost: ${fact}`);
+  }
+  assert.equal(waitDescription.includes('last_tool_calls'), false);
+  assert.equal(waitDescription.includes('reasoning tail'), false);
   assert.equal(schema.properties.result.properties.offset.default, 0);
   assert.equal(schema.properties.result.properties.limit.default, 262144);
   assert.deepEqual(schema.properties.observe.required, ['agent_id']);

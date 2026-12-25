@@ -531,40 +531,17 @@ pub struct PendingRequestView {
 /// itself is shortened to this prefix and marked truncated instead of
 /// silently dropped, keeping even a worst-case 100-request wait projection
 /// inside the response frame cap.
-pub(super) const MAX_QUESTION_SUMMARY_BYTES: usize = 2048;
+pub(super) const MAX_QUESTION_SUMMARY_BYTES: usize = 1024;
 pub(super) const MAX_QUESTION_EMBED_BYTES: usize = 16 * 1024;
 
-fn user_input_question(payload_json: &str) -> Option<String> {
-    serde_json::from_str::<Value>(payload_json)
-        .ok()
-        .and_then(|params| {
-            params
-                .get("question")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-}
-
 fn user_input_question_page(payload_json: &str) -> Option<QuestionView> {
-    let question = user_input_question(payload_json)?;
-    // wait is the only retrieval surface for questions, so embed generously;
-    // a question beyond the cap is honestly marked truncated.
-    let text = truncate_at_char_boundary(&question, MAX_QUESTION_EMBED_BYTES);
+    let params: Value = serde_json::from_str(payload_json).ok()?;
+    let text = params.get("question")?.as_str()?;
+    let end = text.floor_char_boundary(MAX_QUESTION_EMBED_BYTES);
     Some(QuestionView {
-        truncated: text.len() < question.len(),
-        text,
+        truncated: end < text.len(),
+        text: text[..end].to_owned(),
     })
-}
-
-pub(super) fn truncate_at_char_boundary(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_owned();
-    }
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_owned()
 }
 
 pub(super) fn result_page_bounds(
@@ -572,30 +549,18 @@ pub(super) fn result_page_bounds(
     offset: usize,
     limit: usize,
 ) -> Result<(usize, Option<usize>), RpcError> {
-    paged_text_bounds(text, offset, limit, "result")
-}
-
-fn paged_text_bounds(
-    text: &str,
-    offset: usize,
-    limit: usize,
-    field: &str,
-) -> Result<(usize, Option<usize>), RpcError> {
     let total_bytes = text.len();
     if offset > total_bytes || !text.is_char_boundary(offset) {
         return Err(RpcError::new(
             RpcErrorCode::Validation,
-            format!("{field} offset is outside the {field}"),
+            "result offset is outside the result",
         ));
     }
-    let mut end = offset.saturating_add(limit).min(total_bytes);
-    while end > offset && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(offset.saturating_add(limit));
     if end == offset && offset < total_bytes {
         return Err(RpcError::new(
             RpcErrorCode::Validation,
-            format!("{field} limit does not include a complete UTF-8 character"),
+            "result limit does not include a complete UTF-8 character",
         ));
     }
     let next_offset = (end < total_bytes).then_some(end);

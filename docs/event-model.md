@@ -25,6 +25,9 @@ native stdout / RPC frame / telemetry
   批次先归约齐全，再唤醒 wait/scheduler。
 - 归约锁内只做归约与快照，不执行 stop、RPC 或数据库回调。
 - 不是事件总线，也不做事件回放或历史重建；daemon 重启后返回真实不可用的观测。
+- 普通 `MessageUpdated` 和 `PublicReasoningDelta` 只更新内存观测与正文归约，不逐条写入
+  SQLite。带诊断的增量仍保留事件记录；消息结束、轮次、权限、失败与最终结果按原路径持久化。
+  持久事件的 `source_seq` 因此可以有间隔，不能用行数推断收到的流式增量数。
 
 ## 2. 类型化事实与消费者
 

@@ -38,7 +38,7 @@ Codex 支持 plugin 和直接 MCP 两种安装方式。host 注册只服务于�
 | 内容 | 源码／契约 |
 |---|---|
 | 工具清单、输入、输出、注册和错误映射 | [mcp.rs](../crates/external-daemon/src/mcp.rs)：`PUBLIC_TOOLS`、`SubagentMcp`、各 `Agent*Input/Output` |
-| 分页、等待、消息、请求响应的实际语义 | [rpc.rs](../crates/external-daemon/src/rpc.rs)：`RpcService`、`paged_text_bounds` |
+| 分页、等待、消息、请求响应的实际语义 | [handlers.rs](../crates/external-daemon/src/rpc/handlers.rs)：`RpcService`、[wait.rs](../crates/external-daemon/src/rpc/wait.rs)、[views.rs](../crates/external-daemon/src/rpc/views.rs)：`result_page_bounds` |
 | 仓库和写入范围约束 | [general.rs](../crates/external-core/src/general.rs)：`canonical_general_repository`、`validate_manifest`、`validate_write_scope` |
 | 共享类型化事件模型、错误与覆盖合同 | [event-model.md](event-model.md) |
 | 静态公共契约摘要 | [external-subagent-public-api.json](../schema/external-subagent-public-api.json) |
@@ -247,7 +247,7 @@ spawn 标注非幂等；返回超时按变体如实处理：
 | `timed_out` | boolean | 区分本次等待到期与事件唤醒 | 容易把等待到期误判为任务失败；不等于 status=timed_out |
 | `message_receipt` | MessageReceipt/null | 关联输入 message_id 的投递反馈 | 不能获知所发消息的投递状态；不保证模型已经执行消息要求 |
 
-嵌入结果 `next_offset=null` 时已取得全部结果，不必重复 result；否则沿 `next_offset` 继续。终态后的清理（close）与响应（respond）由调用方根据 `result`、`pending_requests` 与工具描述决定；wait 不再携带 advisory instruction 文本。任务失败且该 agent 的 expected/observed 版本不匹配时，版本提示由 spawn 输出的 `version_mismatch` 对象与 result 工具的 `instruction` 承载，wait 不重复。列表形态下 N 份 activity/result 线性放大帧体积，2MiB 上限与分级降级链照常兜底（超出时逐元素收缩结果页，游标保持一致，不会把缩短页伪装成 `next_offset=null`）。
+嵌入结果 `next_offset=null` 时已取得全部结果，不必重复 result；否则沿 `next_offset` 继续。终态后的清理（close）与响应（respond）由调用方根据 `result`、`pending_requests` 与工具描述决定；wait 不再携带 advisory instruction 文本。任务失败且该 agent 的 expected/observed 版本不匹配时，版本提示由 spawn 输出的 `version_mismatch` 对象与 result 工具的 `instruction` 承载，wait 不重复。单项与批量等待统一按 2 MiB 帧预算处理，为增量活动文本预留空间。正常直接返回首页；超预算只降级一次：结果页缩至最多 16 KiB、问题正文至最多 1 KiB，压缩长结构化诊断。缩短的结果仍用 `next_offset` 续读。若仍超限则返回 `oversized`，不消耗活动文本游标；批量调用可减少目标数。
 
 **停滞判断归 host：**daemon 不再做任何自动停滞判定：RUNNING 任务只由封闭集合中的真实来源终态化——自然完成、已发布 runtime 终态、显式 cancel/close、transport frame-limit 故障、lifecycle sink 失败、消息投递或控制响应失败、cancelling drain 与 graceful shutdown、以及 daemon 重启对持久 active 行的收敛。因此一个挂起的任务（例如某条工具调用一直不返回）会一直占用其容量槽位，直到 host 调用 cancel/close、执行显式 cancelling drain，或 daemon graceful shutdown。**注意：普通 drain（cancel_active 默认 false）不取消活跃任务，可能无限等待。** 新执行不再产生 `STALLED_NO_ACTIVITY` reason code；历史持久化的该 reason 仍照常透传（例如 `result.failure_message` 与 `reason_code`）。host 通过 status（RUNNING⇒进程活着）加上本节的 activity 观测（`in_flight_tool_count`/`oldest_in_flight_tool_age_ms` 是否仍有已跟踪调用未返回）自行决定是否 cancel；需要查看最近跑的是哪条指令或调用参数时，调用 observe。in-flight 只证明 subagent 尚未发出该调用的 result 事件，不证明命令子进程在推进；es 不传递工具输出、不探测子进程。
 
@@ -300,7 +300,7 @@ spawn 标注非幂等；返回超时按变体如实处理：
 
 工具调用详情来自各通道 adapter 已解释的公开事件：DSH 的 `tool_call`/`tool_call_update` 在提供 `rawInput` 时返回真实参数，缺失时返回空参数对象并标记 `arguments_truncated: true`；AGY 的 `tool.updated` started 帧携带工具名与参数；Codex 的受限描述符以单键 `arguments.detail` 呈现并遵循既有截断/脱敏规则。工具历史与推理覆盖按实际能力与实际缺口生成，不按 subagent 名称固定：没有逐调用生命周期能力的来源其 `in_flight_tool_count` 保持 0（表示无跟踪信息，不是“无命令运行”），未观察到公开推理的来源 `reasoning` 为 `null` 且 `coverage` 如实反映缺口。尚未启动或 daemon 重启后缺失活动记录时返回空工具列表与诚实 coverage，不补造历史。`dropped_events` 只统计已知丢弃事件，0 不证明 coverage 完整。完整合同见 [event-model.md](event-model.md)。
 
-不返回工具结果，因而不能据此证明执行成功、文件没有变化或任务失败。公开描述中的 `PROGRESSING / EXPECTED_WAIT / NEEDS_CLARIFICATION / NO_PROGRESS_LOOP / INSUFFICIENT_OBSERVABILITY` 是调用方判断用语，**不是返回字段或服务端分类结果**。
+不返回工具结果，因而不能据此证明执行成功、文件没有变化或任务失败。是否陷入无进展循环由调用方结合任务上下文判断；重复读取本身不代表循环，服务端不分类也不自动取消。
 
 ## 8. external_subagent_list
 
@@ -452,7 +452,7 @@ offset 是 UTF-8 **字节偏移**，须是合法字符边界；使用服务端 n
 | Result 的 `reason_code` | string/null | 任务终态的机器可读原因（如 dsh 模型选择被拒为 `MODEL_REJECTED`）；`null` 表示没有特定原因（成功的 completed 任务、旧的无终态行结果，或仅有历史占位原因的记录） | 调用方只能依赖人类可读的 final_text 判断失败类别 |
 | Result 的 `failure_message` | string/null | 失败终态的有界结构化诊断（通常为单行 JSON；早期 fail_claim 行可能为纯文本，按不透明有界字符串防御性解析）；非失败或无持久化细节时为 null | 调用方需回退到 daemon 日志或 sqlite 才能定位失败 |
 
-`partial` 与分页完成是两个维度：可能 `partial=true` 且 `next_offset=null`，表示已取完一个不完整任务产物的全部文本。PublicQuestion 只出现在 wait 的 pending_requests 里且无分页契约——wait 是问题正文的唯一获取面。当整个 wait 响应逼近 2MiB 帧上限时，服务端会把内嵌问题降级为更短的有界前缀并保持 `truncated=true`（request_id 始终可达）；`truncated` 因此表示“文本不完整”，不承诺 16KiB 全长。
+`partial` 与分页完成是两个维度：可能 `partial=true` 且 `next_offset=null`，表示已取完一个不完整任务产物的全部文本。PublicQuestion 只出现在 wait 的 pending_requests 里且无分页契约——wait 是问题正文的唯一获取面。当整个 wait 响应逼近 2MiB 帧上限时，服务端会把内嵌问题降级为更短的有界前缀并保持 `truncated=true`（成功返回时保留 request_id）；`truncated` 因此表示“文本不完整”，不承诺 16KiB 全长。
 
 ### 13.4 PublicPendingRequest
 

@@ -974,6 +974,11 @@ fn task_with_result_holds_one_lock_across_a_resume_and_second_failure() {
         writer_store
             .requeue_task_for_resume_with_message("agent", "resume-msg", "queue", "continue")
             .unwrap();
+        let (queued, result_before_claim, reason) =
+            writer_store.task_with_result("agent").unwrap().unwrap();
+        assert_eq!(queued.phase, TaskPhase::Queued);
+        assert!(result_before_claim.is_none());
+        assert!(reason.is_none(), "a resume must not expose the old terminal reason");
         let claim = writer_store.claim_next("daemon").unwrap().unwrap();
         writer_store
             .mark_session_running(

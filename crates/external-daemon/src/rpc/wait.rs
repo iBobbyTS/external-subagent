@@ -5,23 +5,22 @@
 use super::errors::{map_store, RpcError, RpcErrorCode};
 use super::handlers::{failure_message_projection, RpcService};
 use super::types::{
-    RpcResponse, RpcSuccess, TaskWaitBody, TaskWaitManyBody, TaskWaitQuery, WaitTarget,
-    MAX_PENDING_REQUESTS, MAX_REQUEST_ID_BYTES, MAX_RESPONSE_FRAME_BYTES, MAX_RESULT_CHUNK_BYTES,
+    RpcSuccess, TaskWaitBody, TaskWaitManyBody, TaskWaitQuery, WaitTarget, MAX_PENDING_REQUESTS,
+    MAX_REQUEST_ID_BYTES, MAX_RESPONSE_FRAME_BYTES, MAX_RESULT_CHUNK_BYTES,
 };
 use super::views::{
-    pending_request_view, task_activity_view, task_header_view, truncate_at_char_boundary,
-    MessageReceiptView, PendingRequestView, MAX_QUESTION_SUMMARY_BYTES,
+    pending_request_view, task_activity_view, task_header_view, MessageReceiptView,
+    MAX_QUESTION_SUMMARY_BYTES,
 };
 use crate::scheduler::shrink_persistable_record;
-use crate::PassiveActivitySnapshot;
-use external_store::{PendingRequestState, StoredTaskResult, TaskPhase, TaskRecord};
+use external_store::{PendingRequestState, TaskPhase};
 use std::{
     thread,
     time::{Duration, Instant},
 };
 
 #[cfg(test)]
-use super::types::{MessageInput, RpcMethod, RpcOutcome, RpcRequest};
+use super::types::{MessageInput, RpcMethod, RpcOutcome, RpcRequest, RpcResponse};
 #[cfg(test)]
 use super::views::{
     agent_capabilities, MessageDispositionView, TaskResultView, MAX_QUESTION_EMBED_BYTES,
@@ -33,11 +32,19 @@ use crate::{Scheduler, SchedulerError};
 #[cfg(test)]
 use external_core::GeneralTaskManifest;
 #[cfg(test)]
-use external_store::{Store, TaskOutcome};
+use external_store::{Store, TaskOutcome, TaskRecord};
 #[cfg(test)]
 use std::path::Path;
 #[cfg(test)]
 use std::sync::Arc;
+
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+struct WaitSnapshot {
+    body: TaskWaitBody,
+    terminal: bool,
+    epoch: u64,
+}
 
 impl RpcService {
     pub(super) fn task_wait(
@@ -47,7 +54,9 @@ impl RpcService {
         interrupted: &dyn Fn() -> bool,
     ) -> Result<RpcSuccess, RpcError> {
         match &query.agent_id {
-            WaitTarget::One(agent_id) => self.task_wait_one(agent_id, &query, deadline, interrupted),
+            WaitTarget::One(agent_id) => {
+                self.task_wait_one(agent_id, &query, deadline, interrupted)
+            }
             WaitTarget::Many(agent_ids) => {
                 self.task_wait_many(agent_ids, query.wait_mode, deadline, interrupted)
             }
@@ -65,53 +74,31 @@ impl RpcService {
             if interrupted() {
                 return Err(RpcError::new(RpcErrorCode::Unavailable, "wait interrupted"));
             }
-            // One snapshot per round: the task row, its optional immutable
-            // result, and the terminal reason are read under a single store
-            // lock, so a concurrent terminal write can never be interleaved
-            // between them.
-            let (task, stored_result, reason) = self.require_task_with_result(agent_id)?;
-            let message_receipt = if let Some(id) = &query.message_id {
-                self.store.message(id).map_err(map_store)?.and_then(|m| {
-                    (m.agent_id == *agent_id).then(|| MessageReceiptView {
-                        message_id: m.message_id,
-                        state: format!("{:?}", m.state).to_lowercase(),
-                        failure_code: m.failure_code,
-                    })
-                })
-            } else {
-                None
-            };
-            // The wake decision scans the real pending owner so an actionable
-            // request beyond the 100-record output projection still wakes this
-            // wait; only ordinary progress, message receipts, and records the
-            // caller cannot act on (already responded, unsupported kinds)
-            // keep it blocked.
-            let (pending_requests, wake_respondable) =
-                self.pending_wait_projection(&task.agent_id)?;
-            let activity = self.scheduler.passive_activity_snapshot(&task.agent_id);
-            let terminal = task.phase == TaskPhase::Terminal;
-            let now = Instant::now();
-            if wake_respondable || terminal || now >= deadline {
-                let timed_out = !wake_respondable && !terminal && now >= deadline;
-                // Take-on-delivery happens inside the projection, at the
-                // single response construction point, never mid-loop: only
-                // bytes appended since the previous wait are shipped and the
-                // cursor advances before the frame is bounded.
-                let body = self.wait_body_projection(
-                    &task,
-                    pending_requests,
-                    stored_result,
-                    reason,
-                    message_receipt,
-                    timed_out,
-                    activity,
-                    WaitTailDelivery::Take,
-                )?;
+            if let Some(snapshot) = self.wait_body(agent_id, Instant::now() >= deadline)? {
+                let mut body = snapshot.body;
+                body.timed_out = !snapshot.terminal && body.pending_requests.is_empty();
+                if let Some(id) = &query.message_id {
+                    body.message_receipt =
+                        self.store.message(id).map_err(map_store)?.and_then(|m| {
+                            (m.agent_id == agent_id).then(|| MessageReceiptView {
+                                message_id: m.message_id,
+                                state: format!("{:?}", m.state).to_lowercase(),
+                                failure_code: m.failure_code,
+                            })
+                        });
+                }
                 let mut response = RpcSuccess::TaskWait(body);
                 bound_wait_result(&mut response)?;
+                if let RpcSuccess::TaskWait(body) = &mut response {
+                    self.deliver_wait_tail(agent_id, body);
+                }
                 return Ok(response);
             }
-            thread::sleep((deadline - now).min(Duration::from_millis(10)));
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(WAIT_POLL_INTERVAL),
+            );
         }
     }
 
@@ -129,45 +116,21 @@ impl RpcService {
         deadline: Instant,
         interrupted: &dyn Fn() -> bool,
     ) -> Result<RpcSuccess, RpcError> {
-        // Distinct ids in caller order; repetitions are only flagged in the
-        // error map, the id itself is still awaited and returned.
-        let mut distinct: Vec<String> = Vec::with_capacity(agent_ids.len());
-        let mut seen = std::collections::HashSet::new();
+        let mut bodies: Vec<(String, Option<WaitSnapshot>)> = Vec::new();
         let mut duplicated = std::collections::HashSet::new();
+        let mut unknown = std::collections::HashSet::new();
         for id in agent_ids {
-            if seen.insert(id.clone()) {
-                distinct.push(id.clone());
-            } else {
+            if bodies.iter().any(|(known, _)| known == id) {
                 duplicated.insert(id.clone());
+            } else {
+                bodies.push((id.clone(), None));
             }
         }
-        let mut unknown = std::collections::HashSet::new();
-        // Diagnostic attribution anchor for wait-path failures: a stable id
-        // for the log line (record_failure keys its in-memory latest map by
-        // agent id; a fleet failure belongs to the wait, not one member).
-        let primary_id_hint = agent_ids
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "wait-many".to_owned());
-        // Latest per-agent snapshot: Some((body, terminal, epoch)) once the
-        // agent is terminal (candidate final) or actionable (candidate early
-        // return); None while it is plain running. `epoch` is the task row's
-        // owner_epoch at snapshot time: every claim increments it, so a
-        // terminal → resume → terminal cycle between two poll rounds is
-        // detectable even though the phase reads terminal again — the stale
-        // snapshot (with the previous round's deleted result) is dropped.
-        // Snapshots PEEK the wait tail (cursor untouched); the delivery
-        // cursor is only committed at the single response-construction
-        // point below after the frame passes its size check.
-        let mut bodies: Vec<(String, Option<(TaskWaitBody, bool, u64)>)> =
-            Vec::with_capacity(distinct.len());
-        for id in &distinct {
-            bodies.push((id.clone(), None));
-        }
+        let primary_id_hint = &agent_ids[0];
         loop {
             if interrupted() {
                 self.scheduler.record_failure(
-                    &primary_id_hint,
+                    primary_id_hint,
                     format!(
                         "task_wait interrupted: agents={} duplicated={} unknown={}",
                         agent_ids.len(),
@@ -185,112 +148,53 @@ impl RpcService {
                 if unknown.contains(id) {
                     continue;
                 }
-                let terminal = match slot {
-                    Some((_, true, cached_epoch)) => {
-                        // A terminal snapshot is only final while the row is
-                        // still terminal AND still the same execution
-                        // generation: a concurrent send can resume a terminal
-                        // task (the requeue clears the result row and a new
-                        // claim bumps the epoch), and the resumed run may
-                        // reach terminal again between two of our poll
-                        // rounds. Comparing the epoch catches that loop;
-                        // comparing only the phase would not.
-                        match self.store.get_task(id).map_err(map_store)? {
-                            Some(task)
-                                if task.phase == TaskPhase::Terminal
-                                    && task.owner_epoch == *cached_epoch =>
-                            {
-                                true
-                            }
-                            Some(task) => {
-                                // Phase still terminal but the epoch moved
-                                // (resume + new claim), or the phase left
-                                // terminal: either way the cached snapshot
-                                // is from a previous generation — drop it
-                                // and re-snapshot. Record the drop so a
-                                // "why did the result change" question is
-                                // answerable from the diagnostic log.
-                                self.scheduler.record_failure(
-                                    id,
-                                    format!(
-                                        "task_wait dropped stale terminal snapshot: phase={:?} cached_epoch={} current_epoch={}",
-                                        task.phase, cached_epoch, task.owner_epoch
-                                    ),
-                                );
-                                *slot = None;
-                                all_settled = false;
-                                continue;
-                            }
-                            None => {
-                                // The task row disappeared (unknown).
-                                unknown.insert(id.clone());
-                                continue;
-                            }
-                        }
+                // A send can resume and finish an agent between two rounds.
+                // Reuse its terminal page only for the same execution epoch.
+                if let Some(cached) = slot {
+                    let Some(task) = self.store.get_task(id).map_err(map_store)? else {
+                        unknown.insert(id.clone());
+                        continue;
+                    };
+                    if task.phase == TaskPhase::Terminal && task.owner_epoch == cached.epoch {
+                        any_settled = true;
+                        continue;
                     }
-                    Some((_, false, _)) => false,
-                    None => match self.wait_body(id, false) {
-                        Err(error) if matches!(error.code, RpcErrorCode::NotFound) => {
-                            unknown.insert(id.clone());
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                        Ok(None) => {
-                            all_settled = false;
-                            continue;
-                        }
-                        Ok(Some((body, actionable, terminal, epoch))) => {
-                            if actionable {
-                                any_actionable = true;
-                            }
-                            *slot = Some((body, terminal, epoch));
-                            terminal
-                        }
-                    },
-                };
-                any_settled |= terminal;
-                if !terminal {
-                    all_settled = false;
+                    self.scheduler.record_failure(id, format!(
+                        "task_wait dropped stale terminal snapshot: phase={:?} cached_epoch={} current_epoch={}",
+                        task.phase, cached.epoch, task.owner_epoch
+                    ));
                 }
+                *slot = match self.wait_body(id, now >= deadline) {
+                    Err(error) if matches!(error.code, RpcErrorCode::NotFound) => {
+                        unknown.insert(id.clone());
+                        continue;
+                    }
+                    other => other?,
+                };
+                let terminal = slot.as_ref().is_some_and(|s| s.terminal);
+                any_actionable |= slot
+                    .as_ref()
+                    .is_some_and(|s| !s.body.pending_requests.is_empty());
+                any_settled |= terminal;
+                all_settled &= terminal;
             }
             let settled = all_settled || (wait_mode == super::WaitMode::Any && any_settled);
             if settled || any_actionable || now >= deadline {
                 let deadline_expired = !settled && !any_actionable && now >= deadline;
-                let mut projected: Vec<(String, TaskWaitBody)> = Vec::with_capacity(distinct.len());
-                let mut terminal_ids = std::collections::HashSet::new();
-                for (id, slot) in &bodies {
-                    // Unknown ids carry no body; they are only reported in
-                    // the error map below.
-                    if unknown.contains(id) {
+                let mut projected = Vec::with_capacity(bodies.len());
+                for (id, slot) in bodies {
+                    if unknown.contains(&id) {
                         continue;
                     }
-                    match slot {
-                        Some((body, terminal, _)) => {
-                            if *terminal {
-                                terminal_ids.insert(id.clone());
-                            }
-                            projected.push((id.clone(), body.clone()));
-                        }
-                        None => {
-                            // Still running with no actionable request and
-                            // no captured snapshot: project a fresh forced
-                            // snapshot. timed_out is finalized below.
-                            let (body, _, _, _) = self
-                                .wait_body(id, true)?
-                                .expect("forced snapshot always projects");
-                            projected.push((id.clone(), body));
-                        }
-                    }
-                }
-                // Per-agent timed_out: claimed only when the deadline
-                // actually expired AND this agent is not terminal (a
-                // terminal element embeds its result page).
-                if deadline_expired {
-                    for (id, body) in projected.iter_mut() {
-                        if !terminal_ids.contains(id) {
-                            body.timed_out = true;
-                        }
-                    }
+                    // An early wake may need a fresh snapshot for a running peer.
+                    let snapshot = match slot {
+                        Some(snapshot) => snapshot,
+                        None => self.wait_body(&id, true)?.expect("forced wait snapshot"),
+                    };
+                    let mut body = snapshot.body;
+                    body.timed_out =
+                        deadline_expired && !snapshot.terminal && body.pending_requests.is_empty();
+                    projected.push((id, body));
                 }
                 // The concentrated error map: duplicated repetitions and
                 // unknown ids, each id once.
@@ -307,182 +211,80 @@ impl RpcService {
                         error,
                     },
                 };
-                // Size-check the frame BEFORE committing any delivery
-                // cursor: if the envelope cannot fit even after degradation,
-                // the error return must leave every cursor untouched so a
-                // later wait still sees the undelivered activity text.
-                if let Err(error) = bound_wait_many_result(&mut response) {
-                    // Preserve the degradation dead-end as a diagnostic
-                    // record: the composition (body sizes, question counts,
-                    // page totals after full degradation) is exactly the
-                    // evidence needed to answer "whose 2 MiB was this".
-                    let bodies = &response;
-                    let composition = match bodies {
-                        RpcSuccess::TaskWaitMany { waits } => {
-                            let pages: Vec<String> = waits.bodies.iter().map(|(id, body)| {
-                                let result = body.result.as_ref();
-                                format!(
-                                    "{}:page={}b/{}b",
-                                    id,
-                                    result.map(|view| view.final_text.len()).unwrap_or(0),
-                                    result.map(|view| view.total_bytes).unwrap_or(0)
-                                )
-                            }).collect();
-                            format!(
-                                "task_wait_many oversized: agents={} error_ids={} questions={} pages=[{}]",
-                                waits.bodies.len(),
-                                waits.error.len(),
-                                waits.bodies.iter().map(|(_, body)| body.pending_requests.len()).sum::<usize>(),
-                                pages.join(",")
-                            )
-                        }
-                        _ => "task_wait_many oversized".to_owned(),
-                    };
-                    self.scheduler.record_failure(&primary_id_hint, composition);
+                let bounded = bound_wait_result(&mut response);
+                let RpcSuccess::TaskWaitMany { waits } = &mut response else {
+                    unreachable!()
+                };
+                if let Err(error) = bounded {
+                    let questions: usize = waits
+                        .bodies
+                        .iter()
+                        .map(|(_, body)| body.pending_requests.len())
+                        .sum();
+                    self.scheduler.record_failure(
+                        primary_id_hint,
+                        format!(
+                            "task_wait_many oversized: agents={} questions={questions}",
+                            waits.bodies.len()
+                        ),
+                    );
                     return Err(error);
                 }
-                // The response is now certain to be delivered: commit each
-                // agent's activity-text delivery cursor and apply the
-                // terminal-tail dedup. The shared take-on-delivery helper is
-                // the same implementation the scalar wait runs before
-                // bounding; here it runs only after the whole frame fits, so
-                // an oversized return leaves every cursor untouched.
-                let RpcSuccess::TaskWaitMany { waits } = &mut response else {
-                    unreachable!("response kind was just constructed");
-                };
-                for (id, body) in waits.bodies.iter_mut() {
+                for (id, body) in &mut waits.bodies {
                     self.deliver_wait_tail(id, body);
                 }
                 return Ok(response);
             }
-            thread::sleep((deadline - now).min(Duration::from_millis(10)));
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(WAIT_POLL_INTERVAL),
+            );
         }
     }
 
-    /// One snapshot for one agent inside the list-mode loop. Returns
-    /// `Ok(None)` while the agent is neither terminal nor actionable, and
-    /// `Ok(Some((body, actionable, terminal, owner_epoch)))` when its
-    /// current state should be projected (terminal, or actionable pending
-    /// present). With `force == true` a plain running agent is projected
-    /// too — used at response construction when the deadline expired. The
-    /// actionable and terminal flags are reported separately: a terminal
-    /// body may also carry actionable records, but only the actionable flag
-    /// wakes the loop early and only the terminal flag settles it. The
-    /// returned owner_epoch is the execution generation the snapshot was
-    /// taken under (every claim increments it), letting the caller detect a
-    /// terminal → resume → terminal cycle that a phase check alone misses.
-    /// The wait tail is only PEEKED here; the caller commits the delivery
-    /// cursor at the response-construction point.
-    fn wait_body(
-        &self,
-        agent_id: &str,
-        force: bool,
-    ) -> Result<Option<(TaskWaitBody, bool, bool, u64)>, RpcError> {
+    /// Skip response-only work until the task settles, needs input or the caller
+    /// forces a snapshot. The epoch invalidates cached results after a resume.
+    fn wait_body(&self, agent_id: &str, force: bool) -> Result<Option<WaitSnapshot>, RpcError> {
         let (task, stored_result, reason) = self.require_task_with_result(agent_id)?;
-        let (pending_requests, actionable_now) =
-            self.pending_wait_projection(&task.agent_id)?;
-        let activity = self.scheduler.passive_activity_snapshot(&task.agent_id);
-        let terminal = task.phase == TaskPhase::Terminal;
-        if !terminal && !actionable_now && !force {
-            return Ok(None);
-        }
-        let body = self.wait_body_projection(
-            &task,
-            pending_requests,
-            stored_result,
-            reason,
-            None,  // list-mode bodies never carry a message receipt
-            false, // timed_out is finalized by the caller at construction
-            activity,
-            WaitTailDelivery::Peek,
-        )?;
-        Ok(Some((body, actionable_now, terminal, task.owner_epoch)))
-    }
-
-    /// The single projection of one wait body: the result page (with its
-    /// failure-detail projection), the activity view, and the activity tail.
-    /// Both wait modes build their bodies here. Only the tail delivery point
-    /// differs: the scalar wait TAKES its tail here (the cursor advances
-    /// before the frame is bounded), while the list wait PEEKS here and lets
-    /// the caller commit with [`Self::deliver_wait_tail`] once the whole
-    /// frame fits.
-    fn wait_body_projection(
-        &self,
-        task: &TaskRecord,
-        pending_requests: Vec<PendingRequestView>,
-        stored_result: Option<StoredTaskResult>,
-        reason: Option<String>,
-        message_receipt: Option<MessageReceiptView>,
-        timed_out: bool,
-        activity: Option<PassiveActivitySnapshot>,
-        tail_delivery: WaitTailDelivery,
-    ) -> Result<TaskWaitBody, RpcError> {
-        let terminal = task.phase == TaskPhase::Terminal;
-        let result_page = stored_result
-            .filter(|_| terminal)
-            .map(|stored| {
-                let failure_message = failure_message_projection(task, &stored);
-                self.task_result_view(stored, 0, MAX_RESULT_CHUNK_BYTES, reason, failure_message)
-            })
-            .transpose()?;
-        let mut body = TaskWaitBody {
-            activity: task_activity_view(task.phase, activity),
-            task: task_header_view(task),
-            pending_requests,
-            result: result_page,
-            timed_out,
-            message_receipt,
-        };
-        match tail_delivery {
-            WaitTailDelivery::Take => self.deliver_wait_tail(&task.agent_id, &mut body),
-            WaitTailDelivery::Peek => {
-                // PEEK only: the delivery cursor stays untouched so an
-                // interrupted list-mode wait loses nothing.
-                if let Some(wait_tail) = self.scheduler.peek_wait_tail(&task.agent_id) {
-                    body.activity.latest_text_tail = wait_tail.text;
-                    body.activity.latest_text_truncated = wait_tail.truncated;
-                }
-            }
-        }
-        Ok(body)
-    }
-
-    /// The capped actionable-pending projection shared by both wait modes.
-    /// The wake decision scans the real pending owner, so an actionable
-    /// request beyond the 100-record output projection still wakes the wait;
-    /// only ordinary progress, message receipts, and records the caller
-    /// cannot act on (already responded, unsupported kinds) keep it blocked.
-    /// The projection carries only actionable records and is capped; the wake
-    /// target is the first actionable record, so it is always part of it.
-    /// Returns the projected requests and whether the wait should wake.
-    fn pending_wait_projection(
-        &self,
-        agent_id: &str,
-    ) -> Result<(Vec<PendingRequestView>, bool), RpcError> {
-        let all_pending = self.store.pending_requests(agent_id).map_err(map_store)?;
-        let actionable: Vec<_> = all_pending
-            .iter()
-            .filter(|request| wake_pending_request(request))
-            .cloned()
-            .collect();
-        let respondable = !actionable.is_empty();
-        let pending_requests = actionable
-            .iter()
+        // Filter before limiting so non-actionable requests cannot hide a wakeup.
+        let pending_requests: Vec<_> = self
+            .store
+            .pending_requests(agent_id)
+            .map_err(map_store)?
+            .into_iter()
+            .filter(wake_pending_request)
             .take(MAX_PENDING_REQUESTS)
-            .cloned()
             .map(pending_request_view)
             .collect();
-        Ok((pending_requests, respondable))
+        let actionable = !pending_requests.is_empty();
+        let terminal = task.phase == TaskPhase::Terminal;
+        if !terminal && !actionable && !force {
+            return Ok(None);
+        }
+        let result = stored_result
+            .map(|stored| {
+                let failure = failure_message_projection(&task, &stored);
+                self.task_result_view(stored, 0, MAX_RESULT_CHUNK_BYTES, reason, failure)
+            })
+            .transpose()?;
+        let activity = self.scheduler.passive_activity_snapshot(agent_id);
+        let body = TaskWaitBody {
+            activity: task_activity_view(task.phase, activity),
+            task: task_header_view(&task),
+            pending_requests,
+            result,
+            timed_out: false,
+            message_receipt: None,
+        };
+        Ok(Some(WaitSnapshot {
+            body,
+            terminal,
+            epoch: task.owner_epoch,
+        }))
     }
 
-    /// Take-on-delivery: ship only the bytes appended since the previous
-    /// wait (the cursor advances in the same lock), then strip a tail that
-    /// repeats the final-result page so the same text is not delivered twice.
-    /// This is the single take/dedup implementation behind both wait modes:
-    /// the scalar wait runs it inside its projection before bounding, the list
-    /// wait runs it per body only after the frame fits. The cursor may have
-    /// advanced past what the response body carries in the rolled-out-window
-    /// degradation case, which the tracker itself flags.
+    /// Commit the incremental text cursor only after the whole response fits.
     fn deliver_wait_tail(&self, agent_id: &str, body: &mut TaskWaitBody) {
         if let Some(wait_tail) = self.scheduler.take_wait_tail(agent_id) {
             body.activity.latest_text_tail = wait_tail.text;
@@ -492,14 +294,6 @@ impl RpcService {
             dedup_terminal_tail(&mut body.activity.latest_text_tail, &page.final_text);
         }
     }
-}
-
-/// Whether a wait body delivery advances the activity-text cursor now
-/// (scalar wait / list commit pass) or only reads it (list snapshot).
-#[derive(Clone, Copy)]
-enum WaitTailDelivery {
-    Take,
-    Peek,
 }
 
 /// The terminal wait embeds the final-result page next to the activity tail;
@@ -527,222 +321,65 @@ fn wake_pending_request(request: &external_store::StoredPendingRequest) -> bool 
         && matches!(request.request_type.as_str(), "permission" | "user_input")
 }
 
-// Measure the complete envelope with the largest valid request ID. Degradation
-// is staged: first the structured failure detail is re-shrunk (field-level, so
-// it stays parseable with a latest-suffix tail), then embedded questions fall
-// back to a bounded prefix so actionable request_ids stay reachable, and only
-// as a last resort is the result page itself shortened. The last step derives
-// the cursor from the original total/offset, so it never falsely reports a
-// shortened page as the end of the text or points at a stale offset. Metadata
-// that still exceeds the cap uses the transport's Oversized response.
-fn bound_wait_result(response: &mut RpcSuccess) -> Result<(), RpcError> {
-    let RpcSuccess::TaskWait(body) = response else {
-        return Ok(());
-    };
-    bound_wait_body(body, &|body| {
-        wait_envelope_fits(&RpcSuccess::TaskWait(body.clone()))
-    })
-}
+// A single fallback, not a search for the longest possible prefix.
+const FALLBACK_PAGE_BYTES: usize = 16 * 1024;
+const FALLBACK_DETAIL_BYTES: usize = 2 * 1024;
 
-/// Degradation stages 1-2 shared by the scalar and list waits: re-shrink the
-/// structured failure detail first (field-level, so it stays parseable with a
-/// latest-suffix tail), then fall back to bounded prefixes for embedded
-/// questions so actionable request_ids stay reachable. Every applied shrink
-/// stays in `body`; the return reports whether the envelope measured by
-/// `fits` now fits. The caller owns stage 3 and the commit decision: the
-/// scalar wait commits only a fitting candidate, the list wait keeps the
-/// best-effort shrink for its cooperative pass.
-fn shrink_structured_wait_fields(
-    body: &mut TaskWaitBody,
-    fits: &dyn Fn(&TaskWaitBody) -> Result<bool, RpcError>,
-) -> Result<bool, RpcError> {
-    if fits(body)? {
-        return Ok(true);
-    }
-    // 1. Failure detail only: the result page, its cursor, and the questions
-    //    stay byte-identical.
-    if let Some(view) = body.result.as_ref() {
-        if let Some(original) = view.failure_message.clone() {
-            let fitted = fit_failure_message(body, &original, fits);
-            if let Some(view) = body.result.as_mut() {
-                view.failure_message = Some(fitted);
-            }
-        }
-    }
-    if fits(body)? {
-        return Ok(true);
-    }
-    // 2. Embedded questions (existing bounded-prefix contract).
+fn compact_wait_body(body: &mut TaskWaitBody) {
     for request in &mut body.pending_requests {
-        if let Some(question) = request.question.as_mut() {
-            let full = std::mem::take(&mut question.text);
-            question.text = truncate_at_char_boundary(&full, MAX_QUESTION_SUMMARY_BYTES);
-            question.truncated |= question.text.len() < full.len();
+        if let Some(question) = &mut request.question {
+            if question.text.len() > MAX_QUESTION_SUMMARY_BYTES {
+                question.text.truncate(
+                    question
+                        .text
+                        .floor_char_boundary(MAX_QUESTION_SUMMARY_BYTES),
+                );
+                question.truncated = true;
+            }
         }
     }
-    fits(body)
-}
-
-/// The staged single-body degradation used by the scalar wait.
-/// `fits` measures the complete envelope this body will be embedded in.
-fn bound_wait_body(
-    body: &mut TaskWaitBody,
-    fits: &dyn Fn(&TaskWaitBody) -> Result<bool, RpcError>,
-) -> Result<(), RpcError> {
-    if fits(body)? {
-        return Ok(());
-    }
-    let mut candidate = body.clone();
-    if shrink_structured_wait_fields(&mut candidate, fits)? {
-        *body = candidate;
-        return Ok(());
-    }
-    // 3. Last resort: shorten the result page. The cursor comes from the
-    //    original total/offset.
-    if let Some((end, next_offset)) = shrunk_result_page(&candidate, fits) {
-        if let Some(view) = candidate.result.as_mut() {
+    if let Some(view) = &mut body.result {
+        if let Some(detail) = &mut view.failure_message {
+            if detail.len() > FALLBACK_DETAIL_BYTES {
+                if let Some(shorter) = shrink_persistable_record(detail, FALLBACK_DETAIL_BYTES) {
+                    *detail = shorter;
+                }
+            }
+        }
+        if view.final_text.len() > FALLBACK_PAGE_BYTES {
+            let end = view.final_text.floor_char_boundary(FALLBACK_PAGE_BYTES);
             view.final_text.truncate(end);
-            view.next_offset = next_offset;
+            view.next_offset = Some(view.offset + end);
         }
     }
-    if !fits(&candidate)? {
-        return Err(RpcError::new(
-            RpcErrorCode::Oversized,
-            "response frame exceeds cap",
-        ));
-    }
-    *body = candidate;
-    Ok(())
 }
 
-/// List-mode envelope degradation. Unlike the scalar path, NO single body
-/// must fit the whole frame on its own: N agents each carrying a full-size
-/// result page only fit together, so degradation is cooperative —
-///
-/// 1. every body runs the structured stages (failure-detail shrink, then
-///    bounded question prefixes) measured against the FULL multi-wait
-///    envelope;
-/// 2. repeated stage-3 passes then shorten the body currently carrying the
-///    longest result page — round-robin across bodies, since shrinking one
-///    alone may never suffice — until the whole frame fits;
-/// 3. only when no body can shrink further is the response rejected.
-fn bound_wait_many_result(response: &mut RpcSuccess) -> Result<(), RpcError> {
-    let RpcSuccess::TaskWaitMany { waits } = response else {
-        return Ok(());
+fn bound_wait_result(response: &mut RpcSuccess) -> Result<(), RpcError> {
+    let count = match response {
+        RpcSuccess::TaskWait(_) => 1,
+        RpcSuccess::TaskWaitMany { waits } => waits.bodies.len(),
+        _ => unreachable!(),
     };
-    let error = waits.error.clone();
-    let fits_all =
-        |bodies: &[(String, TaskWaitBody)]| -> Result<bool, RpcError> {
-            wait_envelope_fits(&RpcSuccess::TaskWaitMany {
-                waits: TaskWaitManyBody {
-                    bodies: bodies.to_vec(),
-                    error: error.clone(),
-                },
-            })
-        };
-    let probe_with = |index: usize, replacement: &TaskWaitBody, bodies: &[(String, TaskWaitBody)]| {
-        bodies
-            .iter()
-            .enumerate()
-            .map(|(probe_index, (probe_id, probe_body))| {
-                if probe_index == index {
-                    (probe_id.clone(), replacement.clone())
-                } else {
-                    (probe_id.clone(), probe_body.clone())
-                }
-            })
-            .collect::<Vec<_>>()
+    // The incremental tails are taken after this check. Reserve room for their
+    // worst-case JSON escaping, the outer RPC fields, request id and newline.
+    let reserved = 128 + 6 * (MAX_REQUEST_ID_BYTES + count * crate::MAX_LATEST_TEXT_BYTES);
+    let fits = |response: &RpcSuccess| {
+        let mut budget = FrameBudget(MAX_RESPONSE_FRAME_BYTES - reserved);
+        serde_json::to_writer(&mut budget, response).is_ok()
     };
-    if fits_all(&waits.bodies)? {
+    if fits(response) {
         return Ok(());
     }
-    // Stage 1+2 per body, best-effort: apply the structured shrinks when
-    // they help the shared envelope, but never abort — the next body's
-    // shrink may be the one that makes the frame fit. The shrunk candidate
-    // is kept regardless (best-effort); the verdict comes after every body
-    // had its chance.
-    for index in 0..waits.bodies.len() {
-        let mut candidate = waits.bodies[index].1.clone();
-        let fits = |candidate: &TaskWaitBody| -> Result<bool, RpcError> {
-            fits_all(&probe_with(index, candidate, &waits.bodies))
-        };
-        shrink_structured_wait_fields(&mut candidate, &fits)?;
-        waits.bodies[index].1 = candidate;
-    }
-    if fits_all(&waits.bodies)? {
-        return Ok(());
-    }
-    // Cooperative stage 3. The per-body binary search measures the FULL
-    // envelope, so when several bodies are oversized together no single
-    // shrink can make the frame fit and the search would find nothing.
-    // Instead, first give every body an equal byte budget derived from the
-    // frame cap (accounting for worst-case JSON escaping) and truncate to
-    // it directly — a coarse pass that is guaranteed to fit for any
-    // realistic body count — then fine-tune with the envelope-measured
-    // search, then round-robin any residual.
-    let body_count = waits.bodies.len().max(1);
-    // Six bytes of worst-case JSON escape per input byte, plus envelope
-    // overhead; the budget is intentionally conservative.
-    let budget = (MAX_RESPONSE_FRAME_BYTES / 6) / body_count;
-    for (_, body) in waits.bodies.iter_mut() {
-        if let Some(view) = body.result.as_mut() {
-            if view.final_text.len() > budget {
-                let truncated =
-                    truncate_at_char_boundary(&view.final_text, budget).len();
-                let next = view.offset + truncated;
-                view.final_text.truncate(truncated);
-                view.next_offset = (next < view.total_bytes).then_some(next);
+    match response {
+        RpcSuccess::TaskWait(body) => compact_wait_body(body),
+        RpcSuccess::TaskWaitMany { waits } => {
+            for (_, body) in &mut waits.bodies {
+                compact_wait_body(body);
             }
         }
+        _ => unreachable!(),
     }
-    if fits_all(&waits.bodies)? {
-        return Ok(());
-    }
-    // Fine-tune. The per-body binary search (`shrunk_result_page`) requires
-    // that a SINGLE page's shrink can make the whole frame fit; with many
-    // large bodies (e.g. a fleet of 2 KiB-question carriers plus several
-    // 256 KiB result pages) no single page is ever enough, so that search
-    // returns None and the old loop bailed out with Oversized even though a
-    // joint shrink fits. Instead: repeatedly halve the longest remaining
-    // page — a guaranteed monotone shrink that commits PARTIAL reductions —
-    // until the frame fits or every page is down to one character.
-    // Cursors stay consistent (derived from the original total/offset), so
-    // no shortened page is ever presented as the end.
-    while !fits_all(&waits.bodies)? {
-        let mut target_index = None;
-        let mut target_len = 0usize;
-        for (index, (_, body)) in waits.bodies.iter().enumerate() {
-            if let Some(view) = &body.result {
-                if view.final_text.len() > target_len {
-                    target_len = view.final_text.len();
-                    target_index = Some(index);
-                }
-            }
-        }
-        let Some(index) = target_index else {
-            break;
-        };
-        let (_, body) = &mut waits.bodies[index];
-        let Some(view) = body.result.as_mut() else {
-            break;
-        };
-        let current = view.final_text.len();
-        if current <= 1 {
-            // Every page is already at the floor and the frame still does
-            // not fit: genuinely unrepresentable.
-            break;
-        }
-        // Halve (at a char boundary), never below one character.
-        let target = (current / 2).max(1);
-        let mut end = target.min(current - 1);
-        while !view.final_text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let next = view.offset + end;
-        view.final_text.truncate(end);
-        view.next_offset = (next < view.total_bytes).then_some(next);
-    }
-    if !fits_all(&waits.bodies)? {
+    if !fits(response) {
         return Err(RpcError::new(
             RpcErrorCode::Oversized,
             "response frame exceeds cap",
@@ -751,114 +388,19 @@ fn bound_wait_many_result(response: &mut RpcSuccess) -> Result<(), RpcError> {
     Ok(())
 }
 
-/// Measure the whole wait envelope with the largest valid request ID plus the
-/// newline the transport appends.
-fn wait_envelope_fits(response: &RpcSuccess) -> Result<bool, RpcError> {
-    let envelope = RpcResponse::success("\u{1}".repeat(MAX_REQUEST_ID_BYTES), response.clone());
-    let bytes = serde_json::to_vec(&envelope)
-        .map_err(|_| RpcError::new(RpcErrorCode::Oversized, "response encoding failed"))?;
-    Ok(bytes.len().saturating_add(1) <= MAX_RESPONSE_FRAME_BYTES)
-}
+// Stop counting at the cap without allocating or cloning an encoded response.
+struct FrameBudget(usize);
 
-/// Binary-search the largest structured shrink of `original` whose envelope
-/// still fits. Envelope size is monotone in the shrunk record length, so the
-/// feasible budgets form a prefix. When even the floor record cannot fit, the
-/// caller falls through to the other degradation stages with the floor record.
-fn fit_failure_message(
-    base: &TaskWaitBody,
-    original: &str,
-    fits: &dyn Fn(&TaskWaitBody) -> Result<bool, RpcError>,
-) -> String {
-    let mut lo = 0usize;
-    let mut hi = original.len();
-    let mut best: Option<String> = None;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        match shrink_persistable_record(original, mid) {
-            Some(candidate) if message_body_fits(base, &candidate, fits) => {
-                best = Some(candidate);
-                if mid == hi {
-                    break;
-                }
-                lo = mid + 1;
-            }
-            _ => {
-                if mid == 0 {
-                    break;
-                }
-                hi = mid - 1;
-            }
-        }
+impl std::io::Write for FrameBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = bytes.len().min(self.0);
+        self.0 -= n;
+        Ok(n)
     }
-    best.or_else(|| shrink_persistable_record(original, 0))
-        .unwrap_or_else(|| original.to_owned())
-}
 
-fn message_body_fits(
-    base: &TaskWaitBody,
-    message: &str,
-    fits: &dyn Fn(&TaskWaitBody) -> Result<bool, RpcError>,
-) -> bool {
-    let mut probe = base.clone();
-    if let Some(view) = probe.result.as_mut() {
-        view.failure_message = Some(message.to_owned());
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
-    fits(&probe).unwrap_or(false)
-}
-
-/// The largest prefix of the embedded result page that keeps the envelope in
-/// bounds, with `next_offset` derived from the ORIGINAL `total_bytes`/`offset`
-/// rather than by re-paging the already-paged text. A `None` next offset
-/// therefore still means "this page reaches the end of the text". Returns
-/// `None` when there is no page to shorten or even one character does not
-/// fit.
-fn shrunk_result_page(
-    base: &TaskWaitBody,
-    fits: &dyn Fn(&TaskWaitBody) -> Result<bool, RpcError>,
-) -> Option<(usize, Option<usize>)> {
-    let view = base.result.as_ref()?;
-    let page = &view.final_text;
-    if page.is_empty() {
-        return None;
-    }
-    let offset = view.offset;
-    let total = view.total_bytes;
-    // Candidate byte ends inside the page, always at least one character
-    // (`char_indices` yields 0 first, which is skipped).
-    let ends: Vec<usize> = page
-        .char_indices()
-        .map(|(index, _)| index)
-        .skip(1)
-        .collect();
-    if ends.is_empty() {
-        return None;
-    }
-    let fits_end = |end: usize| {
-        let mut probe = base.clone();
-        if let Some(view) = probe.result.as_mut() {
-            let next = offset + end;
-            view.final_text.truncate(end);
-            view.next_offset = (next < total).then_some(next);
-        }
-        fits(&probe).unwrap_or(false)
-    };
-    if !fits_end(ends[0]) {
-        return None;
-    }
-    let mut lo = 0usize;
-    let mut hi = ends.len() - 1;
-    while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
-        if fits_end(ends[mid]) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let end = ends[lo];
-    let next = offset + end;
-    let next_offset = (next < total).then_some(next);
-    Some((end, next_offset))
 }
 
 #[cfg(test)]
@@ -2893,115 +2435,37 @@ pub(crate) mod wait_tests {
     }
 
     #[test]
-    fn wait_projection_shrinks_only_the_failure_detail_when_that_is_enough() {
+    fn wait_compacts_large_fields_once_without_changing_a_short_page() {
         let detail = realistic_failure_detail();
-        let build = |message: Option<String>, question: String| {
-            synthesized_wait(
-                "RUNTIME_TERMINAL".into(),
-                "RUNTIME_TERMINAL".len() + 100,
-                Some("RUNTIME_TERMINAL".len()),
-                message,
-                vec![user_question("q", question)],
-            )
-        };
-        let with_detail = build(Some(detail.clone()), String::new());
-        let without_detail = build(None, String::new());
-        let contribution = envelope_bytes(&with_detail) - envelope_bytes(&without_detail);
-        let deficit = MAX_RESPONSE_FRAME_BYTES - envelope_bytes(&with_detail);
-        assert!(contribution > 12 && deficit > 0);
-        // An escape-dense question grows the envelope by exactly six bytes per
-        // NUL. Size it to push the envelope over the cap while leaving it under
-        // the cap when the detail is absent, so only the detail stage runs.
-        let question_len = (deficit + contribution / 2).div_ceil(6) + 1;
-        let question = "\u{0}".repeat(question_len);
-        let mut base = build(Some(detail.clone()), question.clone());
-        assert!(envelope_bytes(&base) > MAX_RESPONSE_FRAME_BYTES);
-        assert!(envelope_bytes(&build(None, question.clone())) <= MAX_RESPONSE_FRAME_BYTES);
-        let original_final = match &base {
-            RpcSuccess::TaskWait(TaskWaitBody {
-                result: Some(view),
-                ..
-            }) => view.final_text.clone(),
-            _ => unreachable!(),
-        };
-        bound_wait_result(&mut base).unwrap();
-        let RpcSuccess::TaskWait(TaskWaitBody {
-            result: Some(view),
-            pending_requests,
-            ..
-        }) = &base
-        else {
-            panic!("expected wait response")
-        };
-        assert!(envelope_bytes(&base) <= MAX_RESPONSE_FRAME_BYTES);
-        // Detail shrunk, but still structured JSON with an honest marker.
-        let shrunk = view.failure_message.as_deref().expect("shrunk detail");
-        assert_ne!(shrunk, detail);
-        assert!(shrunk.len() <= detail.len());
-        serde_json::from_str::<serde_json::Value>(shrunk).unwrap();
-        // The result page, its cursor, and the question are byte-identical:
-        // this branch never touches them.
-        assert_eq!(view.final_text, original_final);
-        assert_eq!(view.next_offset, Some("RUNTIME_TERMINAL".len()));
-        assert_eq!(pending_requests.len(), 1);
-        assert_eq!(
-            pending_requests[0].question.as_ref().unwrap().text,
-            question
+        let page = "RUNTIME_TERMINAL";
+        let mut base = synthesized_wait(
+            page.into(),
+            page.len() + 100,
+            Some(page.len()),
+            Some(detail.clone()),
+            vec![user_question(
+                "q",
+                "界".repeat(MAX_RESPONSE_FRAME_BYTES / 3),
+            )],
         );
-        assert!(!pending_requests[0].question.as_ref().unwrap().truncated);
-    }
-
-    #[test]
-    fn wait_projection_shrinks_questions_before_touching_a_paged_result() {
-        let detail = realistic_failure_detail();
-        let build = |message: Option<String>, question: String| {
-            synthesized_wait(
-                "RUNTIME_TERMINAL".into(),
-                "RUNTIME_TERMINAL".len() + 100,
-                Some("RUNTIME_TERMINAL".len()),
-                message,
-                vec![user_question("q", question)],
-            )
-        };
-        // Size the question so that even the smallest structured detail cannot
-        // fit, forcing the question stage; the question stage itself then has
-        // ample room (2048 bytes per embed vs a multi-hundred-KiB oversized
-        // embed).
-        let floor =
-            envelope_bytes(&build(Some("{}".into()), String::new()));
-        let deficit = MAX_RESPONSE_FRAME_BYTES - floor;
-        assert!(deficit > 0);
-        let question_len = (deficit + 1024).div_ceil(6) + 1;
-        let mut base = build(Some(detail.clone()), "\u{0}".repeat(question_len));
-        let mut floor_probe = base.clone();
-        if let RpcSuccess::TaskWait(TaskWaitBody {
-            result: Some(view), ..
-        }) = &mut floor_probe
-        {
-            view.failure_message = Some("{}".into());
-        }
         assert!(envelope_bytes(&base) > MAX_RESPONSE_FRAME_BYTES);
-        assert!(envelope_bytes(&floor_probe) > MAX_RESPONSE_FRAME_BYTES);
         bound_wait_result(&mut base).unwrap();
-        let RpcSuccess::TaskWait(TaskWaitBody {
-            result: Some(view),
-            pending_requests,
-            ..
-        }) = &base
-        else {
-            panic!("expected wait response")
-        };
         assert!(envelope_bytes(&base) <= MAX_RESPONSE_FRAME_BYTES);
-        let question = pending_requests[0].question.as_ref().unwrap();
-        assert!(
-            question.text.len() <= MAX_QUESTION_SUMMARY_BYTES,
-            "questions stage must bound the embed"
-        );
+        let RpcSuccess::TaskWait(body) = base else {
+            unreachable!()
+        };
+        let question = body.pending_requests[0].question.as_ref().unwrap();
         assert!(question.truncated);
-        // The paged result keeps its original cursor.
-        assert_eq!(view.final_text, "RUNTIME_TERMINAL");
-        assert_eq!(view.next_offset, Some("RUNTIME_TERMINAL".len()));
-        assert_eq!(view.total_bytes, "RUNTIME_TERMINAL".len() + 100);
+        assert_eq!(question.text, "界".repeat(MAX_QUESTION_SUMMARY_BYTES / 3));
+        let view = body.result.unwrap();
+        assert_eq!(view.final_text, page);
+        assert_eq!(view.next_offset, Some(page.len()));
+        assert_eq!(view.total_bytes, page.len() + 100);
+        let shrunk = view.failure_message.unwrap();
+        assert!(shrunk.len() < detail.len());
+        let record: serde_json::Value = serde_json::from_str(&shrunk).unwrap();
+        assert_eq!(record["error_code"], "RUNTIME_TERMINAL");
+        assert!(record["stderr_tail"].as_str().unwrap().ends_with("401"));
     }
 
     #[test]
@@ -3045,53 +2509,56 @@ pub(crate) mod wait_tests {
     }
 
     #[test]
-    fn wait_projection_shortens_a_complete_page_to_a_consistent_partial_cursor() {
-        // A complete page that must shrink becomes partial: the cursor comes
-        // from the original total, never from re-paging the shortened text.
-        // The chosen prefix is maximal: one more byte cannot fit.
-        let page = "\u{0}".repeat(MAX_RESULT_CHUNK_BYTES);
-        let mut base = synthesized_wait(
-            page.clone(),
-            page.len(),
-            None,
-            None,
-            (0..MAX_PENDING_REQUESTS)
-                .map(|index| user_question(&format!("q{index}"), "\u{0}".repeat(16 * 1024)))
-                .collect(),
-        );
-        assert!(matches!(
-            &base,
-            RpcSuccess::TaskWait(TaskWaitBody {
-                result: Some(view),
-                ..
-            }) if view.next_offset.is_none()
-        ));
-        assert!(envelope_bytes(&base) > MAX_RESPONSE_FRAME_BYTES);
-        bound_wait_result(&mut base).unwrap();
-        let RpcSuccess::TaskWait(TaskWaitBody {
-            result: Some(view), ..
-        }) = &base
+    fn full_batch_of_typical_answers_needs_no_continuation_even_with_escaped_tails() {
+        let text = "结果".repeat(10_000);
+        let RpcSuccess::TaskWait(body) = synthesized_wait(text.clone(), text.len(), None, None, vec![])
         else {
-            panic!("expected wait response")
+            unreachable!()
         };
-        assert!(envelope_bytes(&base) <= MAX_RESPONSE_FRAME_BYTES);
-        assert!(view.final_text.len() < page.len());
-        let end = view.final_text.len();
-        assert_eq!(view.total_bytes, page.len());
-        assert_eq!(view.next_offset, Some(end));
-        // The chosen prefix is maximal for the real envelope: one more byte
-        // cannot fit.
-        if end + 1 <= page.len() {
-            let mut probe = base.clone();
-            if let RpcSuccess::TaskWait(TaskWaitBody {
-                result: Some(view), ..
-            }) = &mut probe
-            {
-                view.final_text = page[..end + 1].to_owned();
-                view.next_offset = Some(end + 1);
-            }
-            assert!(envelope_bytes(&probe) > MAX_RESPONSE_FRAME_BYTES);
+        let mut response = RpcSuccess::TaskWaitMany {
+            waits: TaskWaitManyBody {
+                bodies: (0..crate::rpc::MAX_WAIT_AGENTS)
+                    .map(|n| ((10_000_000 + n).to_string(), body.clone()))
+                    .collect(),
+                error: Default::default(),
+            },
+        };
+        bound_wait_result(&mut response).unwrap();
+        let RpcSuccess::TaskWaitMany { waits } = &mut response else {
+            unreachable!()
+        };
+        for (_, body) in &mut waits.bodies {
+            let result = body.result.as_ref().unwrap();
+            assert_eq!(result.final_text, text);
+            assert_eq!(result.next_offset, None);
+            body.activity.latest_text_tail = "\0".repeat(crate::MAX_LATEST_TEXT_BYTES);
         }
+        assert!(envelope_bytes(&response) <= MAX_RESPONSE_FRAME_BYTES);
+    }
+
+    #[test]
+    fn wait_preserves_normal_answers_and_fallback_cursor_is_a_utf8_boundary() {
+        let page = "答案。".repeat(7000);
+        let mut response = synthesized_wait(page.clone(), page.len(), None, None, vec![]);
+        bound_wait_result(&mut response).unwrap();
+        let RpcSuccess::TaskWait(body) = &mut response else {
+            unreachable!()
+        };
+        let original = body.result.as_ref().unwrap();
+        assert_eq!(original.final_text, page);
+        assert_eq!(original.next_offset, None);
+        body.pending_requests = (0..MAX_PENDING_REQUESTS)
+            .map(|i| user_question(&format!("q{i}"), "\0".repeat(MAX_QUESTION_EMBED_BYTES)))
+            .collect();
+        bound_wait_result(&mut response).unwrap();
+        let RpcSuccess::TaskWait(body) = response else {
+            unreachable!()
+        };
+        let view = body.result.unwrap();
+        let next = view.next_offset.unwrap();
+        assert_eq!(next, page.floor_char_boundary(FALLBACK_PAGE_BYTES));
+        assert_eq!(view.total_bytes, page.len());
+        assert_eq!(view.final_text + &page[next..], page);
     }
 
     fn inject_wait_delta(tracker: &crate::RuntimeState, delta: &str) {
@@ -3809,12 +3276,7 @@ pub(crate) mod wait_tests {
 
     #[test]
     fn many_wait_fits_a_mixed_fleet_of_large_questions_and_result_pages() {
-        // Reproduction shape: 3 terminal agents with 256 KiB result pages
-        // plus 13 running agents each holding 72 pending user_input
-        // questions of 2048-byte text. Questions degrade only to a 2048-byte
-        // prefix (the embed cap), so the question fleet alone is ~1.9 MiB
-        // before the result pages; no SINGLE page shrink can fit the frame,
-        // only a joint one can.
+        // Result pages and questions both need the fixed fallback.
         let (_d, service, first_id) = fixture();
         let base = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.agent-work/tmp")
@@ -3895,10 +3357,8 @@ pub(crate) mod wait_tests {
 
     #[test]
     fn many_wait_oversized_failure_leaves_delivery_cursors_untouched() {
-        // A frame that cannot fit even after full degradation (16 agents
-        // each with 100 questions of 2048-byte text ≈ 3.2 MiB after the
-        // embed cap) must return Oversized WITHOUT committing any activity
-        // delivery cursor — a later wait still sees the undelivered text.
+        // Even after compaction, 1600 questions plus the reserved activity
+        // windows cannot fit. An error must not advance any delivery cursor.
         let (_d, service, first_id) = fixture();
         let base = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.agent-work/tmp")

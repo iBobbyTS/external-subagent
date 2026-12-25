@@ -385,7 +385,7 @@ impl StoreLifecycleSink {
 
     fn emit_admitted<'a>(
         &'a self,
-        record: RuntimeEnvelope,
+        record: &RuntimeEnvelope,
         admission: &mut Option<MutexGuard<'a, RuntimeLifecycleSnapshot>>,
     ) {
         #[cfg(test)]
@@ -442,7 +442,21 @@ impl StoreLifecycleSink {
                 if let Err(error) = resolved { state.first_error = Some(error.to_string()); return; }
             }
         }
-        if record.diagnostic().is_none() && matches!(record.normalized().map(|event| &event.fact), Some(EventFact::Diagnostic(_) | EventFact::CoverageGap(_))) { return; }
+        // Progress already reached the in-memory tracker. Persist a row only
+        // if it carries a diagnostic; message boundaries still fall through.
+        if record.diagnostic().is_none()
+            && matches!(
+                record.normalized().map(|event| &event.fact),
+                Some(
+                    EventFact::Diagnostic(_)
+                        | EventFact::CoverageGap(_)
+                        | EventFact::MessageUpdated(_)
+                        | EventFact::PublicReasoningDelta(_)
+                )
+            )
+        {
+            return;
+        }
         let pending_request_id = match record.normalized().map(|event| &event.fact) {
             Some(EventFact::InputRequested(request))
                 if request.kind == external_contract::events::InputKind::Question
@@ -527,7 +541,7 @@ impl StoreLifecycleSink {
             _ => None,
         };
         let projection =
-            projection::lifecycle_projection(&record, pending_request_id.as_deref());
+            projection::lifecycle_projection(record, pending_request_id.as_deref());
         let write = LifecycleWrite {
             agent_id: self.agent_id.clone(),
             runtime_agent_id: self.runtime_agent_id.clone(),
@@ -565,7 +579,7 @@ impl LifecycleSink for StoreLifecycleSink {
             return;
         }
         if record.normalized().is_some() && !self.activity.reduce_envelopes(std::slice::from_ref(&record)) { return; }
-        self.emit_admitted(record, &mut admission);
+        self.emit_admitted(&record, &mut admission);
     }
 
     fn emit_batch(&self, events: &[RuntimeEnvelope]) {
@@ -588,7 +602,8 @@ impl LifecycleSink for StoreLifecycleSink {
         // Keep one admission decision through the whole native batch. In
         // particular, neither stop nor terminalization can split its text
         // from the boundary, and accepting the boundary clears its correlation.
-        for envelope in events { self.emit_admitted(envelope.clone(), &mut admission); }
-
+        for envelope in events {
+            self.emit_admitted(envelope, &mut admission);
+        }
     }
 }

@@ -883,7 +883,11 @@ impl RpcService {
         let (end, next_offset) = result_page_bounds(&text, offset, limit)?;
         Ok(TaskResultView {
             outcome: stored.result.outcome,
-            final_text: text[offset..end].to_owned(),
+            final_text: if offset == 0 && end == total_bytes {
+                text
+            } else {
+                text[offset..end].to_owned()
+            },
             partial: stored.result.partial,
             offset,
             total_bytes,

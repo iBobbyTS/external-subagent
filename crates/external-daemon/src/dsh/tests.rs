@@ -3127,14 +3127,12 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId
     };
     let deadline = Instant::now() + SCRIPTED_SYNC_WAIT;
     let saw_first_chunk = loop {
-        let connection = rusqlite::Connection::open(workspace.path().join("state.sqlite")).unwrap();
-        // Typed text deltas settle as `message` facts; the store keeps one
-        // lifecycle summary row per fact, never the canonical JSON envelope.
-        let projected: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM events WHERE agent_id=?1 AND event_type='runtime.fact' \
-             AND json_extract(payload_json, '$.category')='message'",
-            [&agent_id], |row| row.get(0)).unwrap();
-        if projected == 1 {
+        // Typed text deltas are live in the shared activity tracker without a
+        // per-delta SQLite row, so observe the in-memory tail instead.
+        if scheduler
+            .passive_activity_snapshot(&agent_id)
+            .is_some_and(|activity| activity.latest_text_tail.contains("immediate "))
+        {
             break true;
         }
         if Instant::now() >= deadline || starter.is_finished() {
@@ -3143,7 +3141,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId
         thread::sleep(Duration::from_millis(10));
     };
     let writer_was_blocked = !starter.is_finished();
-    // Always release the peer before asserting, including a failed barrier.
+    // Always release the peer before any assertion, including a failed barrier.
     std::fs::write(release, "release").unwrap();
     let started = starter.join().unwrap().unwrap();
     assert!(saw_first_chunk && writer_was_blocked,

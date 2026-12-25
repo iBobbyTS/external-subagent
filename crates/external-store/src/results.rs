@@ -124,13 +124,9 @@ impl Store {
         query_task_result(&connection, agent_id)
     }
 
-    /// Single consistent snapshot of a task row, its optional immutable
-    /// result, and the latest terminal ledger reason. All reads share one
-    /// connection lock, so a concurrent terminal write (including a resume that
-    /// clears `failure_message` and deletes the old result) can never be
-    /// interleaved between them: the returned triple always belongs to the same
-    /// committed database state. Returns `None` only when the task row itself
-    /// is absent.
+    /// Read a task and its current terminal result/reason under one lock.
+    /// Non-terminal rows have no current result, even if the ledger still
+    /// contains terminal entries from before a resume.
     #[allow(clippy::type_complexity)]
     pub fn task_with_result(
         &self,
@@ -140,8 +136,10 @@ impl Store {
         let Some(task) = query_task(&connection, agent_id)? else {
             return Ok(None);
         };
-        // Test-only controlled interleave point, called while the connection
-        // lock is still held so the atomicity contract is directly observable.
+        if task.phase != TaskPhase::Terminal {
+            return Ok(Some((task, None, None)));
+        }
+        // Held across both terminal reads, including the test interleave point.
         #[cfg(test)]
         self.run_snapshot_hook();
         let result = query_task_result(&connection, agent_id)?;

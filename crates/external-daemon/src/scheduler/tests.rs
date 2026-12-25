@@ -6858,7 +6858,9 @@ mod stopping_settlement_ingress_tests {
                 "partial",
                 "{phase:?}"
             );
-            assert_eq!(f.seq(), before + 4);
+            // Streaming text stays in memory; the tool observation, native
+            // error and turn settlement remain durable lifecycle evidence.
+            assert_eq!(f.seq(), before + 3);
             assert_eq!(f.sink.activity.snapshot().window_60s.tool_calls_failed, 1);
             assert!(f.tracker.native_failure().unwrap().original.to_string().contains("interrupted"));
             assert!(f.sink.error().is_none());
@@ -6888,7 +6890,7 @@ mod stopping_settlement_ingress_tests {
             assert!(f.sink.activity.take_wait_tail().text.is_empty());
             assert_eq!(
                 f.seq(),
-                before + 4,
+                before + 3,
                 "post-settlement facts must stay rejected"
             );
         }
@@ -7014,6 +7016,46 @@ mod stopping_settlement_ingress_tests {
             );
             assert_eq!(f.seq(), before, "{mismatch}");
         }
+    }
+
+    #[test]
+    fn progress_updates_live_views_without_writing_per_delta_rows() {
+        let f = Fixture::new();
+        let before = f.seq();
+        f.send(
+            TurnId::Local(1),
+            vec![
+                EventFact::PublicReasoningDelta(PublicReasoning {
+                    message_id: Some(MessageId("partial".into())),
+                    part_id: None,
+                    channel: PublicReasoningChannel::Thought,
+                    delta: "public progress".into(),
+                }),
+                text("partial"),
+            ],
+        );
+        assert!(f.sink.error().is_none());
+        assert_eq!(f.seq(), before);
+        assert_eq!(f.tracker.take_wait_tail().text, "partial");
+        assert_eq!(f.tracker.observation_snapshot().reasoning.text, "public progress");
+
+        f.send(
+            TurnId::Local(1),
+            vec![EventFact::MessageFinished {
+                message_id: MessageId("partial".into()),
+            }],
+        );
+        assert!(f.sink.error().is_none());
+        assert_eq!(f.seq(), before + 1);
+        // The durable sequence is dense, but the publisher sequence still
+        // accounts for both progress events before the message boundary.
+        let db = rusqlite::Connection::open(f._directory.path().join("state.sqlite")).unwrap();
+        let source_seq: u64 = db.query_row(
+            "SELECT source_seq FROM events WHERE agent_id=?1 AND seq=?2",
+            (&f.id, before + 1),
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(source_seq, before + 3);
     }
 }
 

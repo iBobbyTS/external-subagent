@@ -440,28 +440,21 @@ pub struct TaskWaitManyBody {
 /// never collide with an id key.
 mod wait_many {
     use super::{TaskWaitBody, TaskWaitManyBody};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{ser::SerializeMap, Deserialize, Deserializer, Serializer};
     use std::collections::BTreeMap;
 
     pub(super) fn serialize<S: Serializer>(
         body: &TaskWaitManyBody,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let mut map = serde_json::Map::new();
+        let mut map = serializer.serialize_map(None)?;
         for (id, wait) in &body.bodies {
-            map.insert(id.clone(), serde_json::to_value(wait).map_err(|_| {
-                serde::ser::Error::custom("wait body serialization failed")
-            })?);
+            map.serialize_entry(id, wait)?;
         }
         if !body.error.is_empty() {
-            map.insert(
-                "error".to_owned(),
-                serde_json::to_value(&body.error).map_err(|_| {
-                    serde::ser::Error::custom("error map serialization failed")
-                })?,
-            );
+            map.serialize_entry("error", &body.error)?;
         }
-        map.serialize(serializer)
+        map.end()
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
